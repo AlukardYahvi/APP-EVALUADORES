@@ -8,6 +8,9 @@
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     
+    <!-- ExcelJS para exportación a Excel con estilos e impresión -->
+    <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
+    
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -71,22 +74,6 @@
 
         .hide-scroll::-webkit-scrollbar { display: none; }
         .hide-scroll { -ms-overflow-style: none; scrollbar-width: none; }
-
-        @media print {
-            body { background-color: white !important; color: black !important; }
-            #mobile-sidebar, header, #sidebar-backdrop, .no-print { display: none !important; }
-            main { padding: 0 !important; overflow: visible !important; }
-            .app-view { display: none !important; }
-            #view-results { display: block !important; }
-            .print-table { border-collapse: collapse; width: 100%; margin-bottom: 20px; }
-            .print-table th, .print-table td { border: 1px solid #ddd; padding: 10px; text-align: left; font-size: 11pt; }
-            .print-table th { background-color: #f9f2f5 !important; font-weight: bold; -webkit-print-color-adjust: exact; color-adjust: exact; color: #6f1d46 !important;}
-            .print-header { display: flex !important; align-items: center; justify-content: space-between; margin-bottom: 20px; border-bottom: 3px solid #6f1d46; padding-bottom: 15px; }
-            .shadow-sm, .rounded-2xl { box-shadow: none !important; border-radius: 0 !important; border: none !important; }
-            .overflow-x-auto { overflow: visible !important; }
-            .page-break-after { page-break-after: always; }
-        }
-        .print-header { display: none; }
     </style>
 
     <script type="module">
@@ -185,6 +172,7 @@
         let allWorks = [];
         let allUsers = [];
         let allEvaluations = [];
+        let allActivityLogs = []; // NUEVO: Historial de actividad
         let pendingConfirmAction = null;
         let currentEvalWork = null;
         let currentCriteria = []; 
@@ -193,7 +181,31 @@
         window.adminFilterModality = 'all';
         window.adminFilterMaterial = 'all';
         window.adminFilterPhase = 'all';
-        window.isEvaluatingAsAdminOverride = false; // Variable para saber a dónde regresar
+        window.adminSearchWork = '';     // NUEVO: Buscador de trabajos
+        window.adminSearchJudge = '';    // NUEVO: Buscador de jurados
+        window.adminSearchLog = '';      // NUEVO: Buscador de historial
+        window.isEvaluatingAsAdminOverride = false;
+
+        // NUEVO: Función para registrar actividad en Firestore
+        async function logActivity(action, details, customActor = null) {
+            try {
+                const actorName = customActor?.name || currentUserDoc?.name || currentUser?.displayName || 'Usuario Público';
+                const actorEmail = customActor?.email || currentUserDoc?.email || currentUser?.email || 'registro-publico';
+                const actorRole = customActor?.role || (currentUserDoc ? (currentUserDoc.role === 'admin' || ADMIN_EMAILS.includes(currentUserDoc.email) ? 'Administrador' : 'Jurado') : 'Participante');
+
+                await addDoc(collection(db, basePath + 'activity_logs'), {
+                    userUid: currentUser?.uid || 'public',
+                    userName: actorName,
+                    userEmail: actorEmail,
+                    userRole: actorRole,
+                    action: action,
+                    details: details,
+                    timestamp: new Date().toISOString()
+                });
+            } catch (err) {
+                console.warn("No se pudo guardar el registro de actividad:", err);
+            }
+        }
 
         window.showToast = (msg, type = 'info') => {
             const container = document.getElementById('toast-container');
@@ -304,7 +316,6 @@
             }
         });
 
-        // MODIFIED: Fix routeUser to allow admins to see the Judge view
         function routeUser() {
             const isAdmin = currentUserDoc.role === 'admin' || ADMIN_EMAILS.includes(currentUserDoc.email);
             
@@ -316,7 +327,8 @@
                 nav.innerHTML = `
                     <button onclick="switchView('view-admin')" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-house w-5 text-accent-400"></i> Panel de Control</button>
                     <button onclick="switchView('view-judge')" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-clipboard-list w-5 text-accent-400"></i> Mis Asignaciones</button>
-                    <button onclick="switchView('view-results'); renderResults();" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-ranking-star w-5 text-accent-400"></i> Resultados / PDF</button>
+                    <button onclick="switchView('view-results'); renderResults();" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-file-excel w-5 text-accent-400"></i> Resultados / Excel</button>
+                    <button onclick="switchView('view-logs'); renderActivityLogs();" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-clock-rotate-left w-5 text-accent-400"></i> Historial de Actividad</button>
                 `;
                 switchView('view-admin');
             } else {
@@ -332,7 +344,11 @@
         window.loginWithEmail = async (e) => {
             e.preventDefault();
             const btn = document.getElementById('btn-login'); btn.innerHTML = '<span class="loader"></span>'; btn.disabled = true;
-            try { await signInWithEmailAndPassword(auth, document.getElementById('l-email').value, document.getElementById('l-pass').value); } 
+            try { 
+                const cred = await signInWithEmailAndPassword(auth, document.getElementById('l-email').value, document.getElementById('l-pass').value);
+                const uDoc = await getOrCreateUserDoc(cred.user);
+                logActivity('Inicio de Sesión', 'Ingresó mediante correo y contraseña.', { name: uDoc.name, email: uDoc.email, role: uDoc.role === 'admin' || ADMIN_EMAILS.includes(uDoc.email) ? 'Administrador' : 'Jurado' });
+            } 
             catch (e) { showToast("Credenciales incorrectas", "error"); } 
             finally { btn.innerHTML = 'Iniciar Sesión'; btn.disabled = false; }
         };
@@ -345,15 +361,21 @@
             try {
                 const cred = await createUserWithEmailAndPassword(auth, email, document.getElementById('r-pass').value);
                 await getOrCreateUserDoc(cred.user, 'juez', name);
+                logActivity('Registro de Jurado', `Nueva cuenta creada: ${name} (${email}).`, { name, email, role: 'Jurado' });
             } catch (e) { showToast("Error: " + e.message, "error"); btn.innerHTML = 'Crear Cuenta'; btn.disabled = false; }
         };
 
         window.loginWithGoogle = async () => {
-            try { await signInWithPopup(auth, provider); } 
+            try { 
+                const cred = await signInWithPopup(auth, provider);
+                const uDoc = await getOrCreateUserDoc(cred.user);
+                logActivity('Inicio de Sesión', 'Ingresó con cuenta de Google.', { name: uDoc.name, email: uDoc.email, role: uDoc.role === 'admin' || ADMIN_EMAILS.includes(uDoc.email) ? 'Administrador' : 'Jurado' });
+            } 
             catch (e) { if (e.code !== 'auth/popup-closed-by-user') showToast("Error con Google", "error"); }
         };
 
         window.logout = async () => {
+            await logActivity('Cierre de Sesión', 'Cerró sesión en la plataforma.');
             await signOut(auth);
             showToast("Sesión cerrada", "info");
         };
@@ -372,6 +394,7 @@
                     email: email, name: name + ' (Suplente)', role: 'juez', approved: true, assignedWorks: [], createdAt: new Date().toISOString()
                 });
                 await signOut(secondaryAuth);
+                logActivity('Creación de Suplente', `Creó el perfil suplente "${name} (Suplente)" (${email}).`);
                 closeModal('modal-suplente');
                 showToast("Suplente Creado", "success");
                 
@@ -396,8 +419,16 @@
             if (isAdmin) {
                 unsubscribes.push(onSnapshot(collection(db, basePath + 'users'), snap => {
                     allUsers = snap.docs.map(d => ({uid: d.id, ...d.data()})); 
-                    renderAdminJudges();
+                    window.renderAdminJudges();
                     window.renderAdminWorks(); 
+                }));
+
+                // NUEVO: Listener en tiempo real para historial de actividad (solo admin)
+                unsubscribes.push(onSnapshot(collection(db, basePath + 'activity_logs'), snap => {
+                    allActivityLogs = snap.docs
+                        .map(d => ({id: d.id, ...d.data()}))
+                        .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+                    if(!document.getElementById('view-logs').classList.contains('hidden')) window.renderActivityLogs();
                 }));
             }
             
@@ -423,6 +454,7 @@
                     submittedAt: new Date().toISOString()
                 };
                 await addDoc(collection(db, basePath + 'works'), payload);
+                logActivity('Registro de Trabajo', `Se registró "${payload.title}" (${payload.type} - ${payload.category}).`, { name: payload.author, email: payload.institution, role: 'Participante' });
                 showToast("¡Trabajo registrado con éxito!", "success"); e.target.reset();
             } catch (error) { showToast("Error al registrar.", "error"); } finally { btn.innerHTML = 'Registrar Trabajo'; btn.disabled = false; }
         };
@@ -456,24 +488,45 @@
                 phase: document.getElementById('mw-phase').value
             };
             try {
-                if (id) { await updateDoc(doc(db, basePath + 'works', id), payload); showToast("Trabajo actualizado", "success"); } 
-                else { payload.submittedAt = new Date().toISOString(); await addDoc(collection(db, basePath + 'works'), payload); showToast("Trabajo añadido", "success"); }
+                if (id) { 
+                    await updateDoc(doc(db, basePath + 'works', id), payload); 
+                    logActivity('Edición de Trabajo', `Actualizó el trabajo "${payload.title}" (Fase: ${payload.phase}).`);
+                    showToast("Trabajo actualizado", "success"); 
+                } else { 
+                    payload.submittedAt = new Date().toISOString(); 
+                    await addDoc(collection(db, basePath + 'works'), payload); 
+                    logActivity('Alta Manual de Trabajo', `Añadió manualmente el trabajo "${payload.title}" de ${payload.author}.`);
+                    showToast("Trabajo añadido", "success"); 
+                }
                 closeModal('modal-manage-work');
             } catch(e) { showToast("Error al guardar", "error"); }
         };
 
         window.deleteWork = (workId) => {
+            const w = allWorks.find(x => x.id === workId);
             showConfirm('¿Borrar este trabajo? Se perderán sus evaluaciones permanentemente.', async () => {
-                await deleteDoc(doc(db, basePath + 'works', workId)); showToast("Trabajo eliminado", "success");
+                await deleteDoc(doc(db, basePath + 'works', workId)); 
+                logActivity('Eliminación de Trabajo', `Eliminó el trabajo "${w ? w.title : workId}".`);
+                showToast("Trabajo eliminado", "success");
             });
         };
 
-        // MODIFIED: Fix renderAdminJudges to show admins so they can be assigned works
-        function renderAdminJudges() {
+        // ACTUALIZADO: Incluye buscador de evaluadores
+        window.renderAdminJudges = () => {
             const container = document.getElementById('admin-judges-list');
-            const judges = allUsers.filter(u => u.role === 'juez' || u.role === 'admin' || ADMIN_EMAILS.includes(u.email));
+            const allJudges = allUsers.filter(u => u.role === 'juez' || u.role === 'admin' || ADMIN_EMAILS.includes(u.email));
+            const search = (window.adminSearchJudge || '').toLowerCase().trim();
             
-            if (judges.length === 0) { container.innerHTML = `<p class="text-sm text-gray-400 italic">No hay jueces registrados.</p>`; return; }
+            const judges = allJudges.filter(j => {
+                if (!search) return true;
+                return (j.name || '').toLowerCase().includes(search) || (j.email || '').toLowerCase().includes(search);
+            });
+            
+            document.getElementById('stat-judges').textContent = allJudges.length;
+            if (judges.length === 0) { 
+                container.innerHTML = `<p class="text-sm text-gray-400 italic">${search ? 'No se encontraron evaluadores con esa búsqueda.' : 'No hay jueces registrados.'}</p>`; 
+                return; 
+            }
 
             container.innerHTML = judges.map(j => {
                 const assigned = j.assignedWorks?.length || 0;
@@ -494,35 +547,48 @@
                     </div>
                     <div class="flex gap-2 w-full sm:w-auto mt-2 sm:mt-0">
                         <button onclick="toggleApproval('${j.uid}', ${j.approved})" class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 rounded-lg text-xs font-bold ${j.approved ? 'bg-red-50 text-red-600 hover:bg-red-100' : 'bg-green-50 text-green-600 hover:bg-green-100'}">${j.approved ? 'Revocar' : 'Aprobar'}</button>
-                        <button onclick="openAssignModal('${j.uid}', '${j.name}')" ${!j.approved ? 'disabled' : ''} class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 rounded-lg text-xs font-bold bg-brand-50 text-brand-700 hover:bg-brand-100 disabled:opacity-50">Asignar</button>
+                        <button onclick="openAssignModal('${j.uid}', '${j.name.replace(/'/g, "\\'")}')" ${!j.approved ? 'disabled' : ''} class="flex-1 sm:flex-none px-3 py-2 sm:py-1.5 rounded-lg text-xs font-bold bg-brand-50 text-brand-700 hover:bg-brand-100 disabled:opacity-50">Asignar</button>
                         <button onclick="deleteJudge('${j.uid}')" class="px-3 py-2 sm:py-1.5 rounded-lg text-xs font-bold bg-gray-50 text-gray-500 hover:bg-red-50 hover:text-red-600 transition-colors" title="Borrar Juez"><i class="fa-solid fa-trash"></i></button>
                     </div>
                 </div>`;
             }).join('');
-            document.getElementById('stat-judges').textContent = judges.length;
-        }
+        };
 
-        window.toggleApproval = async (uid, status) => { await updateDoc(doc(db, basePath + 'users', uid), { approved: !status }); };
+        window.toggleApproval = async (uid, status) => { 
+            const j = allUsers.find(u => u.uid === uid);
+            await updateDoc(doc(db, basePath + 'users', uid), { approved: !status }); 
+            logActivity(status ? 'Acceso Revocado' : 'Jurado Aprobado', `${status ? 'Revocó' : 'Aprobó'} el acceso de ${j ? j.name : uid}.`);
+        };
         
         window.deleteJudge = (uid) => {
+            const j = allUsers.find(u => u.uid === uid);
              showConfirm('¿Eliminar perfil de juez? Esto NO borra sus evaluaciones existentes.', async () => {
-                await deleteDoc(doc(db, basePath + 'users', uid)); showToast("Juez eliminado de la lista", "success");
+                await deleteDoc(doc(db, basePath + 'users', uid)); 
+                logActivity('Eliminación de Jurado', `Eliminó de la lista a ${j ? j.name : uid}.`);
+                showToast("Juez eliminado de la lista", "success");
             });
         };
 
+        // ACTUALIZADO: Incluye buscador de trabajos
         window.renderAdminWorks = () => {
             const container = document.getElementById('admin-works-list');
+            const search = (window.adminSearchWork || '').toLowerCase().trim();
             
             let filteredWorks = allWorks.filter(w => {
                 let passCategory = window.adminFilterCategory === 'all' || w.category === window.adminFilterCategory;
                 let passModality = window.adminFilterModality === 'all' || w.subModality === window.adminFilterModality;
                 let passMaterial = window.adminFilterMaterial === 'all' || (window.adminFilterMaterial === 'yes' ? w.imageUrl !== '' : w.imageUrl === '');
                 let passPhase = window.adminFilterPhase === 'all' || (w.phase || 'Fase 1 (Selección)') === window.adminFilterPhase;
-                return passCategory && passModality && passMaterial && passPhase;
+                let passSearch = !search || 
+                    (w.title || '').toLowerCase().includes(search) || 
+                    (w.author || '').toLowerCase().includes(search) || 
+                    (w.institution || '').toLowerCase().includes(search) || 
+                    (w.axis || '').toLowerCase().includes(search);
+                return passCategory && passModality && passMaterial && passPhase && passSearch;
             });
 
             if (filteredWorks.length === 0) { 
-                container.innerHTML = `<p class="text-sm text-gray-400 italic mt-4">No hay trabajos con estos filtros aplicados.</p>`; 
+                container.innerHTML = `<p class="text-sm text-gray-400 italic mt-4">No hay trabajos que coincidan con la búsqueda o filtros aplicados.</p>`; 
                 document.getElementById('stat-works').textContent = allWorks.length;
                 return; 
             }
@@ -568,7 +634,7 @@
             
             document.getElementById('stat-works').textContent = allWorks.length;
             document.getElementById('stat-evals').textContent = allEvaluations.length;
-        }
+        };
 
         window.openAssignModal = (uid, name) => {
             document.getElementById('modal-assign-name').textContent = name;
@@ -588,6 +654,7 @@
             document.getElementById('btn-save-assign').onclick = async () => {
                 const selected = Array.from(document.querySelectorAll('.assign-cb:checked')).map(cb => cb.value);
                 await updateDoc(doc(db, basePath + 'users', uid), { assignedWorks: selected });
+                logActivity('Asignación de Trabajos', `Asignó ${selected.length} trabajo(s) al jurado ${name}.`);
                 showToast("Asignaciones guardadas", "success"); closeModal('modal-assign');
             };
             document.getElementById('modal-assign').classList.remove('hidden');
@@ -609,8 +676,12 @@
         };
 
         window.resetEvaluation = (evalId) => {
+            const ev = allEvaluations.find(e => e.id === evalId);
+            const w = ev ? allWorks.find(x => x.id === ev.workId) : null;
             showConfirm("¿Eliminar evaluación? El juez tendrá que calificar de nuevo.", async () => {
-                await deleteDoc(doc(db, basePath + 'evaluations', evalId)); showToast("Evaluación eliminada", "success"); closeModal('modal-reset');
+                await deleteDoc(doc(db, basePath + 'evaluations', evalId)); 
+                logActivity('Reinicio de Evaluación', `Eliminó la evaluación de ${ev ? ev.judgeName : 'juez'} en "${w ? w.title : 'trabajo'}".`);
+                showToast("Evaluación eliminada", "success"); closeModal('modal-reset');
             });
         };
 
@@ -644,6 +715,7 @@
                     status: 'pendiente',
                     createdAt: new Date().toISOString()
                 });
+                logActivity('Reporte de Incidencia', `Reportó en "${workTitle}": ${msg}`);
                 showToast("Reporte enviado al administrador", "success");
             } catch(e) {
                 showToast("Error al enviar reporte", "error");
@@ -716,9 +788,6 @@
             else { matBtn.classList.add('hidden'); }
 
             const existing = allEvaluations.find(e => e.workId === workId && e.judgeUid === currentUser.uid);
-            
-            // Allow admin to override ANY evaluation OR just save their own evaluation. 
-            // In this setup, we just use the current user's UID to track the evaluation.
             const isReadonly = !!existing && !isAdminOverride && currentUserDoc.role !== 'admin'; 
             
             const scores = existing ? existing.scores : {};
@@ -808,8 +877,13 @@
                     observations: document.getElementById('ev-obs').value, timestamp: new Date().toISOString()
                 };
                 const existing = allEvaluations.find(e => e.workId === currentEvalWork.id && e.judgeUid === currentUser.uid);
-                if (existing) await updateDoc(doc(db, basePath + 'evaluations', existing.id), payload);
-                else await addDoc(collection(db, basePath + 'evaluations'), payload);
+                if (existing) {
+                    await updateDoc(doc(db, basePath + 'evaluations', existing.id), payload);
+                    logActivity('Evaluación Actualizada', `Actualizó calificación de "${currentEvalWork.title}" a ${payload.totalScore} pts.`);
+                } else {
+                    await addDoc(collection(db, basePath + 'evaluations'), payload);
+                    logActivity('Evaluación Completada', `Calificó "${currentEvalWork.title}" con ${payload.totalScore} pts.`);
+                }
                 
                 showToast("Evaluación Guardada", "success"); 
                 switchView(window.isEvaluatingAsAdminOverride ? 'view-admin' : 'view-judge');
@@ -818,7 +892,6 @@
 
         window.renderResults = () => {
             const container = document.getElementById('results-content');
-            document.getElementById('print-date').textContent = "Generado el: " + new Date().toLocaleString();
             
             const generateTable = (works, title) => {
                 if (works.length === 0) return '';
@@ -829,10 +902,10 @@
                 }).sort((a, b) => b.average - a.average);
 
                 let html = `
-                <div class="mb-12 page-break-after">
-                    <h3 class="text-2xl font-serif font-bold text-brand-900 mb-4 flex items-center gap-2"><div class="w-1.5 h-6 bg-brand-500 rounded-full no-print"></div> ${title}</h3>
+                <div class="mb-12">
+                    <h3 class="text-2xl font-serif font-bold text-brand-900 mb-4 flex items-center gap-2"><div class="w-1.5 h-6 bg-brand-500 rounded-full"></div> ${title}</h3>
                     <div class="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden overflow-x-auto w-full">
-                        <table class="print-table w-full text-left min-w-[600px]">
+                        <table class="w-full text-left min-w-[600px]">
                             <thead class="bg-brand-50 border-b border-gray-200">
                                 <tr><th class="py-4 px-4 sm:px-6 text-brand-900 text-center">Lugar</th><th class="py-4 px-4 sm:px-6 text-brand-900">Autor / Institución</th><th class="py-4 px-4 sm:px-6 text-brand-900">Título</th><th class="py-4 px-4 sm:px-6 text-center">Fase</th><th class="py-4 px-4 sm:px-6 text-center">Jueces</th><th class="py-4 px-4 sm:px-6 text-center">Promedio</th></tr>
                             </thead>
@@ -860,6 +933,230 @@
                 generateTable(allWorks.filter(w => w.type === 'poster' && w.category === 'Posgrado'), 'Carteles Científicos - Posgrado') +
                 generateTable(allWorks.filter(w => w.type === 'oral' && w.category === 'Licenciatura'), 'Exposiciones Orales - Licenciatura') +
                 generateTable(allWorks.filter(w => w.type === 'oral' && w.category === 'Posgrado'), 'Exposiciones Orales - Posgrado');
+        };
+
+        // NUEVO: Exportación a Excel (.xlsx) con diseño institucional y listo para imprimir
+        window.exportResultsToExcel = async () => {
+            if (typeof ExcelJS === 'undefined') {
+                showToast("No se pudo cargar la librería de Excel. Revisa tu conexión.", "error");
+                return;
+            }
+            const btn = document.getElementById('btn-export-excel');
+            const origHtml = btn.innerHTML;
+            btn.innerHTML = '<span class="loader"></span> Generando Excel...';
+            btn.disabled = true;
+
+            try {
+                const workbook = new ExcelJS.Workbook();
+                workbook.creator = '3er Simposio de Investigación en Medicina 2026 - IPN ESM LICAM';
+                workbook.created = new Date();
+
+                const borderStyle = {
+                    top: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+                    left: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+                    bottom: { style: 'thin', color: { argb: 'FFD1D5DB' } },
+                    right: { style: 'thin', color: { argb: 'FFD1D5DB' } }
+                };
+
+                const addRankingSheet = (sheetName, reportTitle, works) => {
+                    const ws = workbook.addWorksheet(sheetName, {
+                        pageSetup: {
+                            paperSize: 1, // Letter
+                            orientation: 'landscape',
+                            fitToPage: true,
+                            fitToWidth: 1,
+                            fitToHeight: 0,
+                            margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.5, header: 0.2, footer: 0.2 }
+                        }
+                    });
+
+                    // Banner Título
+                    ws.mergeCells('A1:H1');
+                    const titleCell = ws.getCell('A1');
+                    titleCell.value = '3ER SIMPOSIO DE INVESTIGACIÓN EN MEDICINA 2026 — IPN / ESM / LICAM';
+                    titleCell.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
+                    titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF6F1D46' } };
+                    titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
+                    ws.getRow(1).height = 30;
+
+                    // Subtítulo
+                    ws.mergeCells('A2:H2');
+                    const subCell = ws.getCell('A2');
+                    subCell.value = `${reportTitle}   |   Generado: ${new Date().toLocaleString()}`;
+                    subCell.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF4A122D' } };
+                    subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF9F2F5' } };
+                    subCell.alignment = { vertical: 'middle', horizontal: 'center' };
+                    ws.getRow(2).height = 20;
+
+                    ws.addRow([]); // Espacio
+
+                    // Encabezados de tabla
+                    const headers = ['Lugar', 'Autor Expositor', 'Institución', 'Título del Trabajo', 'Modalidad', 'Fase', 'Jueces', 'Promedio'];
+                    const headerRow = ws.addRow(headers);
+                    headerRow.height = 24;
+                    headerRow.eachCell((cell) => {
+                        cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+                        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4A122D' } };
+                        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+                        cell.border = borderStyle;
+                    });
+
+                    const processed = works.map(w => {
+                        const evals = allEvaluations.filter(e => e.workId === w.id);
+                        const avg = evals.length > 0 ? evals.reduce((acc, c) => acc + c.totalScore, 0) / evals.length : 0;
+                        return { ...w, evalCount: evals.length, average: avg };
+                    }).sort((a, b) => b.average - a.average);
+
+                    processed.forEach((w, idx) => {
+                        const hasScore = w.average > 0;
+                        const row = ws.addRow([
+                            hasScore ? `${idx + 1}º` : '-',
+                            w.author || '',
+                            w.institution || '',
+                            w.title || '',
+                            w.subModality || '',
+                            w.phase || 'Fase 1 (Selección)',
+                            w.evalCount,
+                            hasScore ? Number(w.average.toFixed(2)) : 'N/A'
+                        ]);
+
+                        const isTop3 = hasScore && idx < 3;
+                        const bgArgb = isTop3 ? 'FFFEF9C3' : (idx % 2 === 1 ? 'FFF9FAFB' : 'FFFFFFFF');
+
+                        row.eachCell((cell, colNumber) => {
+                            cell.font = { name: 'Calibri', size: 10, bold: (colNumber === 1 || colNumber === 8) };
+                            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgArgb } };
+                            cell.border = borderStyle;
+                            cell.alignment = {
+                                vertical: 'middle',
+                                horizontal: (colNumber === 1 || colNumber === 5 || colNumber === 6 || colNumber === 7 || colNumber === 8) ? 'center' : 'left',
+                                wrapText: true
+                            };
+                        });
+                    });
+
+                    ws.columns = [
+                        { width: 9 }, { width: 24 }, { width: 22 }, { width: 42 },
+                        { width: 13 }, { width: 20 }, { width: 10 }, { width: 13 }
+                    ];
+                };
+
+                addRankingSheet('Carteles Lic', 'Carteles Científicos - Licenciatura', allWorks.filter(w => w.type === 'poster' && w.category === 'Licenciatura'));
+                addRankingSheet('Carteles Posg', 'Carteles Científicos - Posgrado', allWorks.filter(w => w.type === 'poster' && w.category === 'Posgrado'));
+                addRankingSheet('Orales Lic', 'Exposiciones Orales - Licenciatura', allWorks.filter(w => w.type === 'oral' && w.category === 'Licenciatura'));
+                addRankingSheet('Orales Posg', 'Exposiciones Orales - Posgrado', allWorks.filter(w => w.type === 'oral' && w.category === 'Posgrado'));
+
+                // Pestaña 5: Detalle de cada evaluación individual
+                const wsDetail = workbook.addWorksheet('Detalle Evaluaciones', {
+                    pageSetup: { paperSize: 1, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 }
+                });
+                wsDetail.mergeCells('A1:H1');
+                const dTitle = wsDetail.getCell('A1');
+                dTitle.value = 'DETALLE DE CALIFICACIONES INDIVIDUALES Y OBSERVACIONES';
+                dTitle.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+                dTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF6F1D46' } };
+                dTitle.alignment = { vertical: 'middle', horizontal: 'center' };
+                wsDetail.getRow(1).height = 28;
+                wsDetail.addRow([]);
+
+                const dHeaders = ['Formato', 'Categoría', 'Título del Trabajo', 'Autor', 'Jurado Evaluador', 'Puntaje', 'Observaciones', 'Fecha'];
+                const dHeaderRow = wsDetail.addRow(dHeaders);
+                dHeaderRow.height = 24;
+                dHeaderRow.eachCell(cell => {
+                    cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+                    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4A122D' } };
+                    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+                    cell.border = borderStyle;
+                });
+
+                allEvaluations.forEach((ev, idx) => {
+                    const w = allWorks.find(x => x.id === ev.workId);
+                    const row = wsDetail.addRow([
+                        w ? (w.type === 'poster' ? 'Cartel' : 'Oral') : '-',
+                        w ? w.category : '-',
+                        w ? w.title : 'Trabajo eliminado',
+                        w ? w.author : '-',
+                        ev.judgeName || '-',
+                        ev.totalScore,
+                        ev.observations || 'Sin observaciones',
+                        ev.timestamp ? new Date(ev.timestamp).toLocaleString() : '-'
+                    ]);
+                    const bgArgb = idx % 2 === 1 ? 'FFF9FAFB' : 'FFFFFFFF';
+                    row.eachCell((cell, colNumber) => {
+                        cell.font = { name: 'Calibri', size: 10, bold: colNumber === 6 };
+                        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgArgb } };
+                        cell.border = borderStyle;
+                        cell.alignment = { vertical: 'middle', horizontal: (colNumber === 1 || colNumber === 2 || colNumber === 6) ? 'center' : 'left', wrapText: true };
+                    });
+                });
+
+                wsDetail.columns = [
+                    { width: 11 }, { width: 14 }, { width: 38 }, { width: 22 },
+                    { width: 24 }, { width: 11 }, { width: 38 }, { width: 20 }
+                ];
+
+                const buffer = await workbook.xlsx.writeBuffer();
+                const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `Resultados_Simposio_2026_${new Date().toISOString().slice(0,10)}.xlsx`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+
+                logActivity('Exportación a Excel', 'Descargó el reporte oficial de resultados y evaluaciones en Excel (.xlsx).');
+                showToast("Archivo Excel generado y descargado", "success");
+            } catch (err) {
+                console.error(err);
+                showToast("Error al generar el archivo Excel", "error");
+            } finally {
+                btn.innerHTML = origHtml;
+                btn.disabled = false;
+            }
+        };
+
+        // NUEVO: Renderizar historial de actividad (solo admin)
+        window.renderActivityLogs = () => {
+            const container = document.getElementById('admin-logs-list');
+            const search = (window.adminSearchLog || '').toLowerCase().trim();
+
+            const filtered = allActivityLogs.filter(l => {
+                if (!search) return true;
+                return (l.userName || '').toLowerCase().includes(search) ||
+                       (l.userEmail || '').toLowerCase().includes(search) ||
+                       (l.action || '').toLowerCase().includes(search) ||
+                       (l.details || '').toLowerCase().includes(search) ||
+                       (l.userRole || '').toLowerCase().includes(search);
+            });
+
+            document.getElementById('logs-count').textContent = filtered.length;
+
+            if (filtered.length === 0) {
+                container.innerHTML = `<div class="p-10 text-center text-gray-400 italic">No hay registros de actividad que coincidan.</div>`;
+                return;
+            }
+
+            container.innerHTML = filtered.map(l => {
+                const roleColor = l.userRole === 'Administrador' ? 'bg-blue-100 text-blue-700' : (l.userRole === 'Jurado' ? 'bg-brand-100 text-brand-700' : 'bg-amber-100 text-amber-800');
+                const dateStr = l.timestamp ? new Date(l.timestamp).toLocaleString() : '';
+                return `
+                <div class="p-4 sm:p-5 hover:bg-gray-50 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="flex-1 min-w-0">
+                        <div class="flex flex-wrap items-center gap-2 mb-1">
+                            <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${roleColor}">${l.userRole || 'Usuario'}</span>
+                            <span class="font-bold text-sm text-brand-900">${l.userName || 'Desconocido'}</span>
+                            <span class="text-xs text-gray-400 truncate">(${l.userEmail || ''})</span>
+                        </div>
+                        <p class="text-sm font-bold text-gray-800">${l.action}</p>
+                        <p class="text-xs text-gray-600 mt-0.5">${l.details}</p>
+                    </div>
+                    <div class="text-[11px] font-semibold text-gray-400 shrink-0 flex items-center gap-1.5">
+                        <i class="fa-regular fa-clock"></i> ${dateStr}
+                    </div>
+                </div>`;
+            }).join('');
         };
 
     </script>
@@ -1033,23 +1330,36 @@
 
                     <div class="grid lg:grid-cols-[1fr_1.3fr] gap-6 sm:gap-8">
                         <!-- JUECES COL -->
-                        <div class="flex flex-col h-[500px] sm:h-[700px]">
-                            <div class="flex flex-col sm:flex-row sm:items-center justify-between mb-4 sm:mb-5 px-1 gap-2">
+                        <div class="flex flex-col h-[550px] sm:h-[720px]">
+                            <div class="flex flex-col sm:flex-row sm:items-center justify-between mb-3 sm:mb-4 px-1 gap-2">
                                 <div class="flex items-center gap-2 sm:gap-3">
                                     <i class="fa-solid fa-gavel text-brand-500 text-lg sm:text-xl"></i><h3 class="text-xl sm:text-2xl font-bold text-gray-900 font-serif">Gestión de Jurados</h3>
                                 </div>
                                 <button onclick="document.getElementById('modal-suplente').classList.remove('hidden')" class="w-full sm:w-auto px-4 py-2 bg-brand-900 hover:bg-black text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-colors"><i class="fa-solid fa-user-plus"></i> Crear Suplente</button>
                             </div>
+
+                            <!-- NUEVO: Buscador de Evaluadores -->
+                            <div class="relative mb-3">
+                                <i class="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs"></i>
+                                <input type="text" oninput="window.adminSearchJudge = this.value; window.renderAdminJudges();" placeholder="Buscar evaluador por nombre o correo..." class="w-full pl-9 pr-4 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-medium focus:border-brand-500 outline-none shadow-sm">
+                            </div>
+
                             <div id="admin-judges-list" class="flex-1 overflow-y-auto pr-2 sm:pr-3 space-y-3 sm:space-y-4 pb-8 custom-scrollbar"></div>
                         </div>
                         
                         <!-- TRABAJOS COL -->
-                        <div class="flex flex-col h-[500px] sm:h-[700px]">
-                            <div class="flex flex-col sm:flex-row sm:items-center justify-between mb-4 sm:mb-5 px-1 gap-2">
+                        <div class="flex flex-col h-[550px] sm:h-[720px]">
+                            <div class="flex flex-col sm:flex-row sm:items-center justify-between mb-3 sm:mb-4 px-1 gap-2">
                                 <div class="flex items-center gap-2 sm:gap-3">
                                     <i class="fa-solid fa-file-medical text-brand-500 text-lg sm:text-xl"></i><h3 class="text-xl sm:text-2xl font-bold text-gray-900 font-serif">Base de Trabajos</h3>
                                 </div>
                                 <button onclick="openWorkModal()" class="w-full sm:w-auto px-4 py-2 bg-brand-900 hover:bg-black text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-colors"><i class="fa-solid fa-plus"></i> Añadir Manual</button>
+                            </div>
+
+                            <!-- NUEVO: Buscador de Trabajos -->
+                            <div class="relative mb-3">
+                                <i class="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs"></i>
+                                <input type="text" oninput="window.adminSearchWork = this.value; window.renderAdminWorks();" placeholder="Buscar trabajo por título, autor, institución o eje..." class="w-full pl-9 pr-4 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-medium focus:border-brand-500 outline-none shadow-sm">
                             </div>
                             
                             <!-- Barra de Filtros -->
@@ -1121,28 +1431,40 @@
                     </div>
                 </div>
 
-                <!-- VIEW: RESULTS & PDF -->
+                <!-- VIEW: RESULTS & EXCEL -->
                 <div id="view-results" class="app-view hidden max-w-6xl mx-auto animate-fade-in pb-12">
-                    <div class="flex flex-col md:flex-row justify-between items-start md:items-end mb-6 sm:mb-10 no-print gap-4 bg-white p-5 sm:p-8 rounded-2xl sm:rounded-3xl shadow-sm border border-gray-100">
+                    <div class="flex flex-col md:flex-row justify-between items-start md:items-end mb-6 sm:mb-10 gap-4 bg-white p-5 sm:p-8 rounded-2xl sm:rounded-3xl shadow-sm border border-gray-100">
                         <div>
                             <h2 class="text-2xl sm:text-3xl md:text-4xl font-serif font-black text-brand-900">Resultados Finales</h2>
-                            <p class="text-sm sm:text-base text-gray-500 font-medium mt-1 sm:mt-2">Suma y promedio automático en tiempo real.</p>
+                            <p class="text-sm sm:text-base text-gray-500 font-medium mt-1 sm:mt-2">Suma y promedio automático en tiempo real. Exporta a Excel con formato listo para imprimir.</p>
                         </div>
-                        <button onclick="window.print()" class="w-full md:w-auto shrink-0 px-6 sm:px-8 py-3 sm:py-4 bg-brand-900 hover:bg-black text-white rounded-xl sm:rounded-2xl font-black shadow-xl transition-all flex items-center justify-center gap-2 sm:gap-3 text-sm sm:text-lg"><i class="fa-solid fa-print"></i> Generar PDF / Imprimir</button>
-                    </div>
-
-                    <div class="print-header">
-                        <div>
-                            <h1 class="text-2xl font-black font-serif uppercase tracking-widest text-brand-900 m-0">3er Simposio de Investigación en Medicina</h1>
-                            <h2 class="text-lg font-bold text-gray-700 mt-1 m-0">Reporte Oficial de Calificaciones</h2>
-                            <p class="text-sm text-gray-500 mt-1 font-medium m-0" id="print-date"></p>
-                        </div>
-                        <div style="display:flex; gap:10px;">
-                            <img src="logo_ipn.png" style="height: 60px;">
-                            <img src="logo_esm.png" style="height: 60px;">
-                        </div>
+                        <button id="btn-export-excel" onclick="exportResultsToExcel()" class="w-full md:w-auto shrink-0 px-6 sm:px-8 py-3 sm:py-4 bg-green-700 hover:bg-green-800 text-white rounded-xl sm:rounded-2xl font-black shadow-xl transition-all flex items-center justify-center gap-2 sm:gap-3 text-sm sm:text-lg">
+                            <i class="fa-solid fa-file-excel"></i> Exportar a Excel (.xlsx)
+                        </button>
                     </div>
                     <div id="results-content"></div>
+                </div>
+
+                <!-- NUEVO VIEW: ACTIVITY LOGS (SOLO ADMIN) -->
+                <div id="view-logs" class="app-view hidden max-w-6xl mx-auto animate-fade-in pb-12">
+                    <div class="flex flex-col md:flex-row justify-between items-start md:items-end mb-6 sm:mb-8 gap-4 bg-white p-5 sm:p-8 rounded-2xl sm:rounded-3xl shadow-sm border border-gray-100">
+                        <div>
+                            <h2 class="text-2xl sm:text-3xl md:text-4xl font-serif font-black text-brand-900">Historial de Actividad</h2>
+                            <p class="text-sm sm:text-base text-gray-500 font-medium mt-1 sm:mt-2">Registro en tiempo real de todos los movimientos realizados por administradores, jurados y participantes.</p>
+                        </div>
+                        <div class="px-4 py-2 bg-brand-50 text-brand-800 rounded-xl text-xs sm:text-sm font-bold border border-brand-100 shrink-0">
+                            <i class="fa-solid fa-list-ul mr-1.5"></i> <span id="logs-count">0</span> registros
+                        </div>
+                    </div>
+
+                    <div class="relative mb-5">
+                        <i class="fa-solid fa-magnifying-glass absolute left-4 top-1/2 -translate-y-1/2 text-gray-400 text-sm"></i>
+                        <input type="text" oninput="window.adminSearchLog = this.value; window.renderActivityLogs();" placeholder="Filtrar historial por usuario, correo, rol o acción..." class="w-full pl-11 pr-4 py-3.5 bg-white border border-gray-200 rounded-2xl text-sm font-medium focus:border-brand-500 outline-none shadow-sm">
+                    </div>
+
+                    <div class="bg-white rounded-2xl sm:rounded-3xl shadow-sm border border-gray-200 overflow-hidden">
+                        <div id="admin-logs-list" class="divide-y divide-gray-100 max-h-[650px] overflow-y-auto custom-scrollbar"></div>
+                    </div>
                 </div>
 
                 <!-- VIEW: EVALUATION FORM -->

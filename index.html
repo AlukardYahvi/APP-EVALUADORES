@@ -172,7 +172,8 @@
         let allWorks = [];
         let allUsers = [];
         let allEvaluations = [];
-        let allActivityLogs = []; // NUEVO: Historial de actividad
+        let allActivityLogs = [];
+        let allWorkIssues = []; // NUEVO: Incidencias reportadas por jurados
         let pendingConfirmAction = null;
         let currentEvalWork = null;
         let currentCriteria = []; 
@@ -181,12 +182,34 @@
         window.adminFilterModality = 'all';
         window.adminFilterMaterial = 'all';
         window.adminFilterPhase = 'all';
-        window.adminSearchWork = '';     // NUEVO: Buscador de trabajos
-        window.adminSearchJudge = '';    // NUEVO: Buscador de jurados
-        window.adminSearchLog = '';      // NUEVO: Buscador de historial
+        window.adminSearchWork = '';
+        window.adminSearchJudge = '';
+        window.adminSearchLog = '';
         window.isEvaluatingAsAdminOverride = false;
 
-        // NUEVO: Función para registrar actividad en Firestore
+        // NUEVO: Estado del Centro de Operaciones Admin
+        let selectedOpsWorkIds = new Set();
+        window.activeOpsTab = 'works'; // 'works' | 'judges' | 'issues'
+        window.opsFilterSearch = '';
+        window.opsFilterCat = 'all';
+        window.opsFilterType = 'all';
+        window.opsFilterPhase = 'all';
+        window.opsFilterStatus = 'all';
+
+        function isCurrentUserAdmin() {
+            if (!currentUserDoc) return false;
+            return currentUserDoc.role === 'admin' || ADMIN_EMAILS.includes((currentUserDoc.email || '').toLowerCase());
+        }
+
+        function escapeHtml(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         async function logActivity(action, details, customActor = null) {
             try {
                 const actorName = customActor?.name || currentUserDoc?.name || currentUser?.displayName || 'Usuario Público';
@@ -219,6 +242,12 @@
         };
 
         window.switchView = (viewId) => {
+            // Protección estricta de vistas exclusivas de administradores
+            if (['view-admin', 'view-admin-ops', 'view-results', 'view-logs'].includes(viewId) && currentUserDoc && !isCurrentUserAdmin()) {
+                showToast("Acceso exclusivo para administradores.", "error");
+                viewId = currentUserDoc.approved ? 'view-judge' : 'view-pending';
+            }
+
             document.getElementById('view-auth').classList.add('hidden');
             document.getElementById('view-pending').classList.add('hidden');
             document.getElementById('app-layout').classList.add('hidden');
@@ -317,7 +346,7 @@
         });
 
         function routeUser() {
-            const isAdmin = currentUserDoc.role === 'admin' || ADMIN_EMAILS.includes(currentUserDoc.email);
+            const isAdmin = isCurrentUserAdmin();
             
             document.querySelectorAll('.user-name-display').forEach(el => el.textContent = currentUserDoc.name);
             document.querySelectorAll('.user-role-display').forEach(el => el.textContent = isAdmin ? 'Administrador / Jurado' : 'Jurado Evaluador');
@@ -326,10 +355,15 @@
             if (isAdmin) {
                 nav.innerHTML = `
                     <button onclick="switchView('view-admin')" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-house w-5 text-accent-400"></i> Panel de Control</button>
+                    <button onclick="switchView('view-admin-ops'); window.renderAdminOps();" class="w-full text-left px-4 py-3 rounded-xl bg-brand-800/70 hover:bg-brand-800 border border-accent-400/30 transition-colors flex items-center justify-between gap-2 text-sm font-bold text-white">
+                        <span class="flex items-center gap-3"><i class="fa-solid fa-sliders w-5 text-accent-400"></i> Centro de Operaciones</span>
+                        <span id="sidebar-issues-badge" class="hidden px-2 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-black">0</span>
+                    </button>
                     <button onclick="switchView('view-judge')" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-clipboard-list w-5 text-accent-400"></i> Mis Asignaciones</button>
                     <button onclick="switchView('view-results'); renderResults();" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-file-excel w-5 text-accent-400"></i> Resultados / Excel</button>
                     <button onclick="switchView('view-logs'); renderActivityLogs();" class="w-full text-left px-4 py-3 rounded-xl hover:bg-brand-800 transition-colors flex items-center gap-3 text-sm font-medium"><i class="fa-solid fa-clock-rotate-left w-5 text-accent-400"></i> Historial de Actividad</button>
                 `;
+                updateIssuesBadges();
                 switchView('view-admin');
             } else {
                 if (currentUserDoc.approved) {
@@ -339,6 +373,21 @@
                     switchView('view-pending');
                 }
             }
+        }
+
+        function updateIssuesBadges() {
+            const pendingCount = allWorkIssues.filter(i => i.status !== 'resuelto').length;
+            const sideBadge = document.getElementById('sidebar-issues-badge');
+            const tabBadge = document.getElementById('ops-tab-issues-badge');
+            [sideBadge, tabBadge].forEach(el => {
+                if (!el) return;
+                if (pendingCount > 0) {
+                    el.textContent = pendingCount;
+                    el.classList.remove('hidden');
+                } else {
+                    el.classList.add('hidden');
+                }
+            });
         }
 
         window.loginWithEmail = async (e) => {
@@ -408,33 +457,63 @@
 
         function setupDataListeners() {
             cleanupListeners();
-            const isAdmin = currentUserDoc?.role === 'admin' || ADMIN_EMAILS.includes(currentUserDoc?.email);
+            const isAdmin = isCurrentUserAdmin();
             
             unsubscribes.push(onSnapshot(collection(db, basePath + 'works'), snap => {
                 allWorks = snap.docs.map(d => ({id: d.id, ...d.data()}));
-                if (isAdmin) { window.renderAdminWorks(); if(!document.getElementById('view-results').classList.contains('hidden')) renderResults(); }
+                if (isAdmin) { 
+                    window.renderAdminWorks(); 
+                    if(!document.getElementById('view-results').classList.contains('hidden')) renderResults(); 
+                    if(!document.getElementById('view-admin-ops').classList.contains('hidden')) window.renderAdminOps();
+                }
                 if (isAdmin || (currentUserDoc?.role === 'juez' && currentUserDoc?.approved)) renderJudgeWorks();
             }));
             
             if (isAdmin) {
                 unsubscribes.push(onSnapshot(collection(db, basePath + 'users'), snap => {
                     allUsers = snap.docs.map(d => ({uid: d.id, ...d.data()})); 
+                    // Mantener sincronizado currentUserDoc en caso de cambios en sus propias asignaciones
+                    const me = allUsers.find(u => u.uid === currentUser?.uid);
+                    if (me) currentUserDoc = me;
                     window.renderAdminJudges();
-                    window.renderAdminWorks(); 
+                    window.renderAdminWorks();
+                    renderJudgeWorks();
+                    if(!document.getElementById('view-admin-ops').classList.contains('hidden')) window.renderAdminOps();
                 }));
 
-                // NUEVO: Listener en tiempo real para historial de actividad (solo admin)
                 unsubscribes.push(onSnapshot(collection(db, basePath + 'activity_logs'), snap => {
                     allActivityLogs = snap.docs
                         .map(d => ({id: d.id, ...d.data()}))
                         .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
                     if(!document.getElementById('view-logs').classList.contains('hidden')) window.renderActivityLogs();
                 }));
+
+                // NUEVO: Listener de incidencias reportadas (solo admin)
+                unsubscribes.push(onSnapshot(collection(db, basePath + 'work_issues'), snap => {
+                    allWorkIssues = snap.docs
+                        .map(d => ({id: d.id, ...d.data()}))
+                        .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+                    updateIssuesBadges();
+                    if(!document.getElementById('view-admin-ops').classList.contains('hidden')) window.renderAdminOps();
+                }));
+            } else if (currentUser) {
+                // Para jurados: escuchar cambios en su propio documento por si un admin les asigna o retira trabajos en vivo
+                unsubscribes.push(onSnapshot(doc(db, basePath + 'users', currentUser.uid), snap => {
+                    if (snap.exists()) {
+                        currentUserDoc = snap.data();
+                        if (currentUserDoc.approved) renderJudgeWorks();
+                    }
+                }));
             }
             
             unsubscribes.push(onSnapshot(collection(db, basePath + 'evaluations'), snap => {
                 allEvaluations = snap.docs.map(d => ({id: d.id, ...d.data()}));
-                if (isAdmin) { window.renderAdminWorks(); if(!document.getElementById('view-results').classList.contains('hidden')) renderResults(); }
+                if (isAdmin) { 
+                    window.renderAdminWorks(); 
+                    window.renderAdminJudges();
+                    if(!document.getElementById('view-results').classList.contains('hidden')) renderResults(); 
+                    if(!document.getElementById('view-admin-ops').classList.contains('hidden')) window.renderAdminOps();
+                }
                 if (isAdmin || (currentUserDoc?.role === 'juez' && currentUserDoc?.approved)) renderJudgeWorks();
             }));
         }
@@ -511,7 +590,6 @@
             });
         };
 
-        // ACTUALIZADO: Incluye buscador de evaluadores
         window.renderAdminJudges = () => {
             const container = document.getElementById('admin-judges-list');
             const allJudges = allUsers.filter(u => u.role === 'juez' || u.role === 'admin' || ADMIN_EMAILS.includes(u.email));
@@ -569,7 +647,6 @@
             });
         };
 
-        // ACTUALIZADO: Incluye buscador de trabajos
         window.renderAdminWorks = () => {
             const container = document.getElementById('admin-works-list');
             const search = (window.adminSearchWork || '').toLowerCase().trim();
@@ -635,6 +712,469 @@
             document.getElementById('stat-works').textContent = allWorks.length;
             document.getElementById('stat-evals').textContent = allEvaluations.length;
         };
+
+        // ============================================================
+        // NUEVO: CENTRO DE OPERACIONES ADMIN (EXCLUSIVO ADMINISTRADORES)
+        // ============================================================
+
+        function getApprovedJudges() {
+            return allUsers
+                .filter(u => u.approved && (u.role === 'juez' || u.role === 'admin' || ADMIN_EMAILS.includes((u.email || '').toLowerCase())))
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        }
+
+        function getFilteredOpsWorks() {
+            const q = (window.opsFilterSearch || '').toLowerCase().trim();
+            return allWorks.filter(w => {
+                const evalCount = allEvaluations.filter(e => e.workId === w.id).length;
+                const assignedCount = allUsers.filter(u => (u.assignedWorks || []).includes(w.id)).length;
+                const phase = w.phase || 'Fase 1 (Selección)';
+
+                if (window.opsFilterCat !== 'all' && w.category !== window.opsFilterCat) return false;
+                if (window.opsFilterType !== 'all' && w.type !== window.opsFilterType) return false;
+                if (window.opsFilterPhase !== 'all' && phase !== window.opsFilterPhase) return false;
+
+                if (window.opsFilterStatus === 'evaluated' && evalCount === 0) return false;
+                if (window.opsFilterStatus === 'unevaluated' && evalCount > 0) return false;
+                if (window.opsFilterStatus === 'under3' && assignedCount >= 3) return false;
+                if (window.opsFilterStatus === 'unassigned' && assignedCount > 0) return false;
+
+                if (q) {
+                    const hit = (w.title || '').toLowerCase().includes(q) ||
+                                (w.author || '').toLowerCase().includes(q) ||
+                                (w.institution || '').toLowerCase().includes(q);
+                    if (!hit) return false;
+                }
+                return true;
+            });
+        }
+
+        window.switchOpsTab = (tab) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            window.activeOpsTab = tab;
+            ['works', 'judges', 'issues'].forEach(t => {
+                const panel = document.getElementById(`ops-panel-${t}`);
+                const btn = document.getElementById(`ops-tab-${t}`);
+                if (t === tab) {
+                    panel.classList.remove('hidden');
+                    btn.classList.add('bg-brand-600', 'text-white', 'shadow-md');
+                    btn.classList.remove('bg-white', 'text-gray-600', 'hover:bg-gray-50');
+                } else {
+                    panel.classList.add('hidden');
+                    btn.classList.remove('bg-brand-600', 'text-white', 'shadow-md');
+                    btn.classList.add('bg-white', 'text-gray-600', 'hover:bg-gray-50');
+                }
+            });
+            window.renderAdminOps();
+        };
+
+        window.renderAdminOps = () => {
+            if (!isCurrentUserAdmin()) return;
+
+            // Limpiar IDs seleccionados que ya no existan
+            const validWorkIds = new Set(allWorks.map(w => w.id));
+            selectedOpsWorkIds.forEach(id => { if (!validWorkIds.has(id)) selectedOpsWorkIds.delete(id); });
+
+            // Poblar selector de evaluadores para acciones masivas (preservando selección actual)
+            const bulkJudgeSel = document.getElementById('ops-bulk-judge');
+            if (bulkJudgeSel) {
+                const prevVal = bulkJudgeSel.value;
+                const judges = getApprovedJudges();
+                bulkJudgeSel.innerHTML = '<option value="">Selecciona un evaluador...</option>' +
+                    judges.map(j => `<option value="${j.uid}">${escapeHtml(j.name)} (${(j.assignedWorks || []).length} asig.)</option>`).join('');
+                if (prevVal && judges.some(j => j.uid === prevVal)) bulkJudgeSel.value = prevVal;
+            }
+
+            updateOpsSelectionUI();
+
+            if (window.activeOpsTab === 'works') renderOpsWorksPanel();
+            else if (window.activeOpsTab === 'judges') renderOpsJudgesPanel();
+            else if (window.activeOpsTab === 'issues') renderOpsIssuesPanel();
+        };
+
+        function updateOpsSelectionUI() {
+            const count = selectedOpsWorkIds.size;
+            const badge = document.getElementById('ops-selected-count');
+            const bar = document.getElementById('ops-bulk-bar');
+            if (badge) badge.textContent = count;
+            if (bar) {
+                if (count > 0) bar.classList.remove('opacity-60');
+                else bar.classList.add('opacity-60');
+            }
+        }
+
+        window.toggleOpsWorkSelection = (workId, checked) => {
+            if (checked) selectedOpsWorkIds.add(workId);
+            else selectedOpsWorkIds.delete(workId);
+            updateOpsSelectionUI();
+        };
+
+        window.selectAllVisibleOpsWorks = (select) => {
+            const visible = getFilteredOpsWorks();
+            if (select) visible.forEach(w => selectedOpsWorkIds.add(w.id));
+            else visible.forEach(w => selectedOpsWorkIds.delete(w.id));
+            renderOpsWorksPanel();
+            updateOpsSelectionUI();
+        };
+
+        window.clearOpsSelection = () => {
+            selectedOpsWorkIds.clear();
+            renderOpsWorksPanel();
+            updateOpsSelectionUI();
+        };
+
+        function renderOpsWorksPanel() {
+            const container = document.getElementById('ops-works-list');
+            const filtered = getFilteredOpsWorks();
+            const approvedJudges = getApprovedJudges();
+
+            const countEl = document.getElementById('ops-visible-count');
+            if (countEl) countEl.textContent = `${filtered.length} de ${allWorks.length} trabajos`;
+
+            if (filtered.length === 0) {
+                container.innerHTML = `<div class="p-10 text-center bg-white rounded-2xl border border-dashed border-gray-300 text-gray-400 italic">No hay trabajos que coincidan con estos filtros.</div>`;
+                return;
+            }
+
+            container.innerHTML = filtered.map(w => {
+                const isSelected = selectedOpsWorkIds.has(w.id);
+                const workEvals = allEvaluations.filter(e => e.workId === w.id);
+                const evalJudgeUids = new Set(workEvals.map(e => e.judgeUid));
+                const assignedJudges = allUsers.filter(u => (u.assignedWorks || []).includes(w.id));
+                const unassignedJudges = approvedJudges.filter(j => !assignedJudges.some(a => a.uid === j.uid));
+                const phase = w.phase || 'Fase 1 (Selección)';
+
+                const chipsHtml = assignedJudges.length === 0
+                    ? `<span class="text-xs text-red-500 font-semibold italic">Sin evaluadores asignados</span>`
+                    : assignedJudges.map(j => {
+                        const done = evalJudgeUids.has(j.uid);
+                        return `
+                        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border ${done ? 'bg-green-50 text-green-800 border-green-200' : 'bg-brand-50 text-brand-800 border-brand-200'}">
+                            <i class="fa-solid ${done ? 'fa-circle-check text-green-600' : 'fa-clock text-brand-400'} text-[11px]"></i>
+                            <span class="max-w-[160px] truncate">${escapeHtml(j.name)}</span>
+                            <button onclick="quickRemoveJudgeFromWork('${w.id}', '${j.uid}')" class="ml-0.5 w-4 h-4 rounded-full hover:bg-red-100 hover:text-red-600 flex items-center justify-center transition-colors" title="Retirar evaluador de este trabajo">
+                                <i class="fa-solid fa-xmark text-[10px]"></i>
+                            </button>
+                        </span>`;
+                    }).join('');
+
+                return `
+                <div class="bg-white p-4 rounded-2xl border-2 transition-all shadow-sm ${isSelected ? 'border-brand-500 bg-brand-50/20' : 'border-gray-200 hover:border-gray-300'}">
+                    <div class="flex items-start gap-3">
+                        <input type="checkbox" ${isSelected ? 'checked' : ''} onchange="toggleOpsWorkSelection('${w.id}', this.checked)" class="mt-1 w-5 h-5 rounded text-brand-600 cursor-pointer shrink-0">
+                        <div class="flex-1 min-w-0">
+                            <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                                <div class="flex flex-wrap items-center gap-1.5">
+                                    <span class="text-[10px] font-black uppercase px-2 py-0.5 rounded ${w.type === 'poster' ? 'bg-blue-50 text-blue-700' : 'bg-orange-50 text-orange-700'}">${w.type === 'poster' ? 'Cartel' : 'Oral'}</span>
+                                    <span class="text-[10px] font-bold px-2 py-0.5 rounded bg-gray-100 text-gray-700">${escapeHtml(w.category)}</span>
+                                    <span class="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">${escapeHtml(phase)}</span>
+                                    <span class="text-[10px] font-black px-2 py-0.5 rounded ${workEvals.length > 0 ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-500'}">
+                                        <i class="fa-solid fa-star text-[9px]"></i> ${workEvals.length} eval${workEvals.length === 1 ? '' : 's'}
+                                    </span>
+                                </div>
+                                <div class="flex items-center gap-1.5">
+                                    ${workEvals.length > 0 ? `
+                                        <button onclick="quickResetSingleWorkEvals('${w.id}')" class="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold transition-colors flex items-center gap-1" title="Resetear todas las evaluaciones de este trabajo">
+                                            <i class="fa-solid fa-rotate-left"></i> Resetear (${workEvals.length})
+                                        </button>` : ''}
+                                    <button onclick="openWorkModal('${w.id}')" class="px-2 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-600 text-[11px] font-bold" title="Editar trabajo"><i class="fa-solid fa-pen"></i></button>
+                                </div>
+                            </div>
+
+                            <h4 class="font-bold text-gray-900 text-sm leading-snug">${escapeHtml(w.title)}</h4>
+                            <p class="text-xs text-gray-500 mt-0.5">${escapeHtml(w.author)} • <span class="text-gray-400">${escapeHtml(w.institution)}</span></p>
+
+                            <div class="mt-3 pt-3 border-t border-gray-100 flex flex-wrap items-center gap-2">
+                                ${chipsHtml}
+                                <select onchange="if(this.value){ quickAssignJudgeToWork('${w.id}', this.value); this.value=''; }" class="ml-auto text-xs font-bold bg-gray-50 hover:bg-brand-50 text-brand-800 border border-gray-200 hover:border-brand-300 rounded-lg px-2.5 py-1.5 outline-none cursor-pointer max-w-[210px]">
+                                    <option value="">+ Asignar evaluador...</option>
+                                    ${unassignedJudges.map(j => `<option value="${j.uid}">${escapeHtml(j.name)} (${(j.assignedWorks || []).length})</option>`).join('')}
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        window.quickAssignJudgeToWork = async (workId, judgeUid) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            const judge = allUsers.find(u => u.uid === judgeUid);
+            const work = allWorks.find(w => w.id === workId);
+            if (!judge || !work) return;
+            const current = new Set(judge.assignedWorks || []);
+            if (current.has(workId)) { showToast("Este evaluador ya está asignado a ese trabajo.", "info"); return; }
+            current.add(workId);
+            try {
+                await updateDoc(doc(db, basePath + 'users', judgeUid), { assignedWorks: Array.from(current) });
+                logActivity('Asignación Rápida', `Asignó a ${judge.name} al trabajo "${work.title}".`);
+                showToast(`Asignado: ${judge.name}`, "success");
+            } catch (e) { showToast("Error al asignar evaluador.", "error"); }
+        };
+
+        window.quickRemoveJudgeFromWork = async (workId, judgeUid) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            const judge = allUsers.find(u => u.uid === judgeUid);
+            const work = allWorks.find(w => w.id === workId);
+            if (!judge || !work) return;
+            const updated = (judge.assignedWorks || []).filter(id => id !== workId);
+            try {
+                await updateDoc(doc(db, basePath + 'users', judgeUid), { assignedWorks: updated });
+                logActivity('Retiro Rápido de Evaluador', `Retiró a ${judge.name} del trabajo "${work.title}".`);
+                showToast(`Retirado: ${judge.name}`, "info");
+            } catch (e) { showToast("Error al retirar evaluador.", "error"); }
+        };
+
+        window.quickResetSingleWorkEvals = (workId) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            const work = allWorks.find(w => w.id === workId);
+            const evals = allEvaluations.filter(e => e.workId === workId);
+            if (evals.length === 0) { showToast("Este trabajo no tiene evaluaciones.", "info"); return; }
+            showConfirm(`¿Resetear las ${evals.length} evaluación(es) de "${work ? work.title : 'este trabajo'}"? Quedará libre para volver a ser evaluado por sus jueces asignados.`, async () => {
+                try {
+                    await Promise.all(evals.map(ev => deleteDoc(doc(db, basePath + 'evaluations', ev.id))));
+                    logActivity('Reinicio de Evaluaciones', `Reseteó ${evals.length} evaluación(es) del trabajo "${work ? work.title : workId}".`);
+                    showToast(`Se resetearon ${evals.length} evaluaciones.`, "success");
+                } catch (e) { showToast("Error al resetear evaluaciones.", "error"); }
+            });
+        };
+
+        window.bulkResetEvaluations = () => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            if (selectedOpsWorkIds.size === 0) { showToast("Selecciona al menos un trabajo primero.", "error"); return; }
+            const targetEvals = allEvaluations.filter(e => selectedOpsWorkIds.has(e.workId));
+            if (targetEvals.length === 0) { showToast("Los trabajos seleccionados no tienen evaluaciones registradas.", "info"); return; }
+
+            const wCount = selectedOpsWorkIds.size;
+            showConfirm(`¿Resetear ${targetEvals.length} evaluación(es) pertenecientes a ${wCount} trabajo(s) seleccionado(s)? Todos quedarán libres para volver a evaluarse (los jueces asignados se conservan).`, async () => {
+                try {
+                    await Promise.all(targetEvals.map(ev => deleteDoc(doc(db, basePath + 'evaluations', ev.id))));
+                    logActivity('Reinicio Masivo de Evaluaciones', `Reseteó ${targetEvals.length} evaluación(es) en ${wCount} trabajo(s) seleccionado(s).`);
+                    selectedOpsWorkIds.clear();
+                    showToast(`¡Listo! ${targetEvals.length} evaluaciones reseteadas.`, "success");
+                    window.renderAdminOps();
+                } catch (e) { showToast("Error durante el reseteo masivo.", "error"); }
+            });
+        };
+
+        window.bulkAssignJudge = async () => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            if (selectedOpsWorkIds.size === 0) { showToast("Selecciona al menos un trabajo.", "error"); return; }
+            const judgeUid = document.getElementById('ops-bulk-judge').value;
+            if (!judgeUid) { showToast("Elige un evaluador de la lista.", "error"); return; }
+
+            const judge = allUsers.find(u => u.uid === judgeUid);
+            if (!judge) return;
+            const merged = new Set(judge.assignedWorks || []);
+            const before = merged.size;
+            selectedOpsWorkIds.forEach(id => merged.add(id));
+            const added = merged.size - before;
+
+            try {
+                await updateDoc(doc(db, basePath + 'users', judgeUid), { assignedWorks: Array.from(merged) });
+                logActivity('Asignación Masiva', `Asignó ${added} trabajo(s) nuevo(s) a ${judge.name} (de ${selectedOpsWorkIds.size} seleccionados).`);
+                showToast(`Se asignaron ${added} trabajo(s) nuevo(s) a ${judge.name}.`, "success");
+            } catch (e) { showToast("Error en asignación masiva.", "error"); }
+        };
+
+        window.bulkUnassignJudge = async () => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            if (selectedOpsWorkIds.size === 0) { showToast("Selecciona al menos un trabajo.", "error"); return; }
+            const judgeUid = document.getElementById('ops-bulk-judge').value;
+            if (!judgeUid) { showToast("Elige un evaluador de la lista.", "error"); return; }
+
+            const judge = allUsers.find(u => u.uid === judgeUid);
+            if (!judge) return;
+            const prev = judge.assignedWorks || [];
+            const updated = prev.filter(id => !selectedOpsWorkIds.has(id));
+            const removed = prev.length - updated.length;
+            if (removed === 0) { showToast(`${judge.name} no estaba asignado a los trabajos seleccionados.`, "info"); return; }
+
+            try {
+                await updateDoc(doc(db, basePath + 'users', judgeUid), { assignedWorks: updated });
+                logActivity('Retiro Masivo de Evaluador', `Retiró a ${judge.name} de ${removed} trabajo(s) seleccionado(s).`);
+                showToast(`Se retiró a ${judge.name} de ${removed} trabajo(s).`, "success");
+            } catch (e) { showToast("Error al retirar evaluador.", "error"); }
+        };
+
+        window.bulkClearAllJudgesFromWorks = () => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            if (selectedOpsWorkIds.size === 0) { showToast("Selecciona al menos un trabajo.", "error"); return; }
+            const affectedUsers = allUsers.filter(u => (u.assignedWorks || []).some(id => selectedOpsWorkIds.has(id)));
+            if (affectedUsers.length === 0) { showToast("Los trabajos seleccionados no tienen jueces asignados.", "info"); return; }
+
+            const wCount = selectedOpsWorkIds.size;
+            showConfirm(`¿Quitar TODOS los evaluadores asignados de los ${wCount} trabajo(s) seleccionado(s)? (No borra evaluaciones ya guardadas).`, async () => {
+                try {
+                    await Promise.all(affectedUsers.map(u => {
+                        const cleaned = (u.assignedWorks || []).filter(id => !selectedOpsWorkIds.has(id));
+                        return updateDoc(doc(db, basePath + 'users', u.uid), { assignedWorks: cleaned });
+                    }));
+                    logActivity('Liberación Masiva de Jueces', `Retiró todos los evaluadores de ${wCount} trabajo(s) seleccionado(s).`);
+                    showToast(`Se liberaron los jueces de ${wCount} trabajo(s).`, "success");
+                } catch (e) { showToast("Error al liberar jueces.", "error"); }
+            });
+        };
+
+        window.bulkUpdateWorkField = (field) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            if (selectedOpsWorkIds.size === 0) { showToast("Selecciona al menos un trabajo.", "error"); return; }
+            const selId = field === 'phase' ? 'ops-bulk-phase' : 'ops-bulk-type';
+            const val = document.getElementById(selId).value;
+            if (!val) { showToast("Selecciona el nuevo valor a aplicar.", "error"); return; }
+
+            const label = field === 'phase' ? `Fase a "${val}"` : `Formato a "${val === 'poster' ? 'Cartel' : 'Oral'}"`;
+            const wIds = Array.from(selectedOpsWorkIds);
+            showConfirm(`¿Cambiar ${label} en los ${wIds.length} trabajo(s) seleccionado(s)?`, async () => {
+                try {
+                    await Promise.all(wIds.map(id => updateDoc(doc(db, basePath + 'works', id), { [field]: val })));
+                    logActivity('Actualización Masiva', `Cambió ${label} en ${wIds.length} trabajo(s).`);
+                    document.getElementById(selId).value = '';
+                    showToast(`Actualizados ${wIds.length} trabajo(s).`, "success");
+                } catch (e) { showToast("Error en actualización masiva.", "error"); }
+            });
+        };
+
+        function renderOpsJudgesPanel() {
+            const container = document.getElementById('ops-judges-list');
+            const judges = getApprovedJudges();
+            if (judges.length === 0) {
+                container.innerHTML = `<div class="p-10 text-center bg-white rounded-2xl border border-dashed border-gray-300 text-gray-400 italic">No hay evaluadores aprobados aún.</div>`;
+                return;
+            }
+
+            container.innerHTML = judges.map(j => {
+                const assignedIds = j.assignedWorks || [];
+                const validAssigned = assignedIds.filter(id => allWorks.some(w => w.id === id));
+                const doneIds = new Set(allEvaluations.filter(e => e.judgeUid === j.uid).map(e => e.workId));
+                const completedCount = validAssigned.filter(id => doneIds.has(id)).length;
+                const pendingCount = validAssigned.length - completedCount;
+                const pct = validAssigned.length > 0 ? Math.round((completedCount / validAssigned.length) * 100) : 0;
+                const otherJudges = judges.filter(o => o.uid !== j.uid);
+
+                return `
+                <div class="bg-white p-4 sm:p-5 rounded-2xl border border-gray-200 shadow-sm flex flex-col gap-3">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                            <h4 class="font-bold text-brand-900 text-base">${escapeHtml(j.name)}</h4>
+                            <p class="text-xs text-gray-500">${escapeHtml(j.email)}</p>
+                        </div>
+                        <div class="flex items-center gap-2 text-xs font-bold">
+                            <span class="px-2.5 py-1 rounded-lg bg-green-50 text-green-700 border border-green-200">✅ ${completedCount} evaluados</span>
+                            <span class="px-2.5 py-1 rounded-lg ${pendingCount > 0 ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-gray-50 text-gray-400 border-gray-200'} border">⏳ ${pendingCount} pendientes</span>
+                        </div>
+                    </div>
+
+                    <div class="w-full bg-gray-100 rounded-full h-2.5 overflow-hidden">
+                        <div class="h-full rounded-full transition-all ${pct === 100 && validAssigned.length > 0 ? 'bg-green-500' : 'bg-brand-600'}" style="width: ${pct}%"></div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100">
+                        <div class="flex items-center gap-2 flex-1 min-w-[240px]">
+                            <select id="transfer-target-${j.uid}" class="flex-1 p-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold outline-none" ${pendingCount === 0 ? 'disabled' : ''}>
+                                <option value="">Relevar ${pendingCount} pendiente(s) a...</option>
+                                ${otherJudges.map(o => `<option value="${o.uid}">${escapeHtml(o.name)} (${(o.assignedWorks || []).length} asig.)</option>`).join('')}
+                            </select>
+                            <button onclick="transferPendingWorks('${j.uid}')" ${pendingCount === 0 ? 'disabled' : ''} class="px-3 py-2 bg-brand-600 hover:bg-brand-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-colors shrink-0">
+                                <i class="fa-solid fa-right-left mr-1"></i> Transferir
+                            </button>
+                        </div>
+                        <button onclick="openAssignModal('${j.uid}', '${escapeHtml(j.name).replace(/'/g, "\\'")}')" class="px-3 py-2 bg-brand-50 hover:bg-brand-100 text-brand-700 rounded-xl text-xs font-bold">Checklist</button>
+                        <button onclick="clearJudgeAssignments('${j.uid}')" ${validAssigned.length === 0 ? 'disabled' : ''} class="px-3 py-2 bg-red-50 hover:bg-red-100 disabled:opacity-40 text-red-600 rounded-xl text-xs font-bold">Vaciar</button>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        window.transferPendingWorks = (fromUid) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            const toUid = document.getElementById(`transfer-target-${fromUid}`)?.value;
+            if (!toUid) { showToast("Selecciona el evaluador de relevo.", "error"); return; }
+
+            const fromJudge = allUsers.find(u => u.uid === fromUid);
+            const toJudge = allUsers.find(u => u.uid === toUid);
+            if (!fromJudge || !toJudge) return;
+
+            const doneIds = new Set(allEvaluations.filter(e => e.judgeUid === fromUid).map(e => e.workId));
+            const pendingIds = (fromJudge.assignedWorks || []).filter(id => allWorks.some(w => w.id === id) && !doneIds.has(id));
+            if (pendingIds.length === 0) { showToast("Este juez no tiene trabajos pendientes.", "info"); return; }
+
+            showConfirm(`¿Transferir ${pendingIds.length} trabajo(s) pendiente(s) de ${fromJudge.name} a ${toJudge.name}? (Los ya evaluados permanecen con ${fromJudge.name}).`, async () => {
+                try {
+                    const updatedFrom = (fromJudge.assignedWorks || []).filter(id => !pendingIds.includes(id));
+                    const updatedTo = Array.from(new Set([...(toJudge.assignedWorks || []), ...pendingIds]));
+                    await Promise.all([
+                        updateDoc(doc(db, basePath + 'users', fromUid), { assignedWorks: updatedFrom }),
+                        updateDoc(doc(db, basePath + 'users', toUid), { assignedWorks: updatedTo })
+                    ]);
+                    logActivity('Relevo de Evaluador', `Transfirió ${pendingIds.length} trabajo(s) pendiente(s) de ${fromJudge.name} a ${toJudge.name}.`);
+                    showToast(`¡Relevo completado! ${pendingIds.length} trabajos transferidos.`, "success");
+                } catch (e) { showToast("Error al transferir trabajos.", "error"); }
+            });
+        };
+
+        window.clearJudgeAssignments = (uid) => {
+            if (!isCurrentUserAdmin()) { showToast("Acceso exclusivo para administradores.", "error"); return; }
+            const judge = allUsers.find(u => u.uid === uid);
+            if (!judge) return;
+            showConfirm(`¿Quitar todas las asignaciones de ${judge.name}? (Sus evaluaciones ya enviadas NO se borran).`, async () => {
+                try {
+                    await updateDoc(doc(db, basePath + 'users', uid), { assignedWorks: [] });
+                    logActivity('Vaciado de Asignaciones', `Vació todas las asignaciones de ${judge.name}.`);
+                    showToast(`Asignaciones de ${judge.name} vaciadas.`, "success");
+                } catch (e) { showToast("Error al vaciar asignaciones.", "error"); }
+            });
+        };
+
+        function renderOpsIssuesPanel() {
+            const container = document.getElementById('ops-issues-list');
+            if (allWorkIssues.length === 0) {
+                container.innerHTML = `<div class="p-10 text-center bg-white rounded-2xl border border-dashed border-gray-300 text-gray-400 italic"><i class="fa-solid fa-circle-check text-3xl text-green-400 mb-2 block"></i>No hay incidencias reportadas por los jurados.</div>`;
+                return;
+            }
+
+            container.innerHTML = allWorkIssues.map(issue => {
+                const resolved = issue.status === 'resuelto';
+                const dateStr = issue.createdAt ? new Date(issue.createdAt).toLocaleString() : '';
+                return `
+                <div class="bg-white p-4 sm:p-5 rounded-2xl border-2 ${resolved ? 'border-gray-100 opacity-75' : 'border-red-200 bg-red-50/20'} shadow-sm flex flex-col sm:flex-row justify-between gap-4">
+                    <div class="flex-1 min-w-0">
+                        <div class="flex flex-wrap items-center gap-2 mb-1.5">
+                            <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${resolved ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">${resolved ? 'Resuelto' : 'Pendiente'}</span>
+                            <span class="text-xs font-bold text-brand-900">${escapeHtml(issue.judgeName)}</span>
+                            <span class="text-[11px] text-gray-400">${dateStr}</span>
+                        </div>
+                        <h4 class="font-bold text-sm text-gray-900">${escapeHtml(issue.workTitle)}</h4>
+                        <p class="text-xs sm:text-sm text-gray-700 mt-1.5 bg-white p-3 rounded-xl border border-gray-100">"${escapeHtml(issue.message)}"</p>
+                    </div>
+                    <div class="flex sm:flex-col gap-2 shrink-0 justify-end">
+                        ${issue.workId ? `<button onclick="openWorkModal('${issue.workId}')" class="px-3 py-2 bg-brand-50 hover:bg-brand-100 text-brand-700 rounded-xl text-xs font-bold">Editar Trabajo</button>` : ''}
+                        <button onclick="toggleIssueResolved('${issue.id}', ${resolved})" class="px-3 py-2 ${resolved ? 'bg-gray-100 text-gray-600' : 'bg-green-600 hover:bg-green-700 text-white'} rounded-xl text-xs font-bold">${resolved ? 'Reabrir' : 'Marcar Resuelto'}</button>
+                        <button onclick="deleteWorkIssue('${issue.id}')" class="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-xs font-bold">Borrar</button>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        window.toggleIssueResolved = async (issueId, currentlyResolved) => {
+            if (!isCurrentUserAdmin()) return;
+            const nextStatus = currentlyResolved ? 'pendiente' : 'resuelto';
+            await updateDoc(doc(db, basePath + 'work_issues', issueId), { status: nextStatus });
+            logActivity('Gestión de Incidencia', `Marcó una incidencia como ${nextStatus}.`);
+            showToast(`Incidencia marcada como ${nextStatus}.`, "success");
+        };
+
+        window.deleteWorkIssue = (issueId) => {
+            if (!isCurrentUserAdmin()) return;
+            showConfirm("¿Eliminar este reporte de incidencia?", async () => {
+                await deleteDoc(doc(db, basePath + 'work_issues', issueId));
+                showToast("Reporte eliminado.", "info");
+            });
+        };
+
+        // ============================================================
+        // FIN CENTRO DE OPERACIONES ADMIN
+        // ============================================================
 
         window.openAssignModal = (uid, name) => {
             document.getElementById('modal-assign-name').textContent = name;
@@ -935,7 +1475,6 @@
                 generateTable(allWorks.filter(w => w.type === 'oral' && w.category === 'Posgrado'), 'Exposiciones Orales - Posgrado');
         };
 
-        // NUEVO: Exportación a Excel (.xlsx) con diseño institucional y listo para imprimir
         window.exportResultsToExcel = async () => {
             if (typeof ExcelJS === 'undefined') {
                 showToast("No se pudo cargar la librería de Excel. Revisa tu conexión.", "error");
@@ -961,7 +1500,7 @@
                 const addRankingSheet = (sheetName, reportTitle, works) => {
                     const ws = workbook.addWorksheet(sheetName, {
                         pageSetup: {
-                            paperSize: 1, // Letter
+                            paperSize: 1,
                             orientation: 'landscape',
                             fitToPage: true,
                             fitToWidth: 1,
@@ -970,7 +1509,6 @@
                         }
                     });
 
-                    // Banner Título
                     ws.mergeCells('A1:H1');
                     const titleCell = ws.getCell('A1');
                     titleCell.value = '3ER SIMPOSIO DE INVESTIGACIÓN EN MEDICINA 2026 — IPN / ESM / LICAM';
@@ -979,7 +1517,6 @@
                     titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
                     ws.getRow(1).height = 30;
 
-                    // Subtítulo
                     ws.mergeCells('A2:H2');
                     const subCell = ws.getCell('A2');
                     subCell.value = `${reportTitle}   |   Generado: ${new Date().toLocaleString()}`;
@@ -988,9 +1525,8 @@
                     subCell.alignment = { vertical: 'middle', horizontal: 'center' };
                     ws.getRow(2).height = 20;
 
-                    ws.addRow([]); // Espacio
+                    ws.addRow([]);
 
-                    // Encabezados de tabla
                     const headers = ['Lugar', 'Autor Expositor', 'Institución', 'Título del Trabajo', 'Modalidad', 'Fase', 'Jueces', 'Promedio'];
                     const headerRow = ws.addRow(headers);
                     headerRow.height = 24;
@@ -1046,7 +1582,6 @@
                 addRankingSheet('Orales Lic', 'Exposiciones Orales - Licenciatura', allWorks.filter(w => w.type === 'oral' && w.category === 'Licenciatura'));
                 addRankingSheet('Orales Posg', 'Exposiciones Orales - Posgrado', allWorks.filter(w => w.type === 'oral' && w.category === 'Posgrado'));
 
-                // Pestaña 5: Detalle de cada evaluación individual
                 const wsDetail = workbook.addWorksheet('Detalle Evaluaciones', {
                     pageSetup: { paperSize: 1, orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0 }
                 });
@@ -1117,7 +1652,6 @@
             }
         };
 
-        // NUEVO: Renderizar historial de actividad (solo admin)
         window.renderActivityLogs = () => {
             const container = document.getElementById('admin-logs-list');
             const search = (window.adminSearchLog || '').toLowerCase().trim();
@@ -1311,6 +1845,9 @@
                             <h2 class="text-2xl sm:text-3xl lg:text-4xl font-serif font-black text-brand-900">Panel de Control General</h2>
                             <p class="text-sm sm:text-base text-gray-500 font-medium mt-1">Supervisión, asignación y control total del Simposio.</p>
                         </div>
+                        <button onclick="switchView('view-admin-ops'); window.renderAdminOps();" class="px-5 py-3 bg-brand-600 hover:bg-brand-700 text-white rounded-xl font-bold text-xs sm:text-sm shadow-lg shadow-brand-500/20 flex items-center justify-center gap-2 transition-all">
+                            <i class="fa-solid fa-sliders text-accent-400"></i> Ir a Centro de Operaciones Rápidas
+                        </button>
                     </div>
 
                     <div class="grid grid-cols-2 md:grid-cols-3 gap-4 sm:gap-6 mb-8 sm:mb-10">
@@ -1338,7 +1875,6 @@
                                 <button onclick="document.getElementById('modal-suplente').classList.remove('hidden')" class="w-full sm:w-auto px-4 py-2 bg-brand-900 hover:bg-black text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-colors"><i class="fa-solid fa-user-plus"></i> Crear Suplente</button>
                             </div>
 
-                            <!-- NUEVO: Buscador de Evaluadores -->
                             <div class="relative mb-3">
                                 <i class="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs"></i>
                                 <input type="text" oninput="window.adminSearchJudge = this.value; window.renderAdminJudges();" placeholder="Buscar evaluador por nombre o correo..." class="w-full pl-9 pr-4 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-medium focus:border-brand-500 outline-none shadow-sm">
@@ -1356,7 +1892,6 @@
                                 <button onclick="openWorkModal()" class="w-full sm:w-auto px-4 py-2 bg-brand-900 hover:bg-black text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-colors"><i class="fa-solid fa-plus"></i> Añadir Manual</button>
                             </div>
 
-                            <!-- NUEVO: Buscador de Trabajos -->
                             <div class="relative mb-3">
                                 <i class="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs"></i>
                                 <input type="text" oninput="window.adminSearchWork = this.value; window.renderAdminWorks();" placeholder="Buscar trabajo por título, autor, institución o eje..." class="w-full pl-9 pr-4 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-medium focus:border-brand-500 outline-none shadow-sm">
@@ -1389,6 +1924,140 @@
 
                             <div id="admin-works-list" class="flex-1 overflow-y-auto pr-2 sm:pr-3 space-y-3 sm:space-y-4 pb-8 custom-scrollbar"></div>
                         </div>
+                    </div>
+                </div>
+
+                <!-- NUEVO VIEW: CENTRO DE OPERACIONES ADMIN (EXCLUSIVO ADMIN) -->
+                <div id="view-admin-ops" class="app-view hidden max-w-7xl mx-auto animate-fade-in pb-12">
+                    <div class="mb-6 bg-brand-950 text-white p-6 sm:p-8 rounded-2xl sm:rounded-3xl shadow-xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                        <div>
+                            <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/20 text-[10px] font-black uppercase tracking-widest text-accent-400 mb-2">
+                                <i class="fa-solid fa-shield-halved"></i> Exclusivo Administradores
+                            </div>
+                            <h2 class="text-2xl sm:text-3xl font-serif font-black">Centro de Operaciones Rápidas</h2>
+                            <p class="text-xs sm:text-sm text-brand-100 mt-1">Reseteo masivo de evaluaciones, asignación/retiro en 1 clic, relevo de jueces y atención de incidencias.</p>
+                        </div>
+                        <div class="flex flex-wrap gap-2 w-full md:w-auto">
+                            <button id="ops-tab-works" onclick="switchOpsTab('works')" class="flex-1 md:flex-none px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-brand-600 text-white shadow-md transition-all">
+                                <i class="fa-solid fa-layer-group mr-1.5"></i> Masivo Trabajos
+                            </button>
+                            <button id="ops-tab-judges" onclick="switchOpsTab('judges')" class="flex-1 md:flex-none px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-white text-gray-600 hover:bg-gray-50 transition-all">
+                                <i class="fa-solid fa-users-gear mr-1.5"></i> Carga y Relevos
+                            </button>
+                            <button id="ops-tab-issues" onclick="switchOpsTab('issues')" class="flex-1 md:flex-none px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-white text-gray-600 hover:bg-gray-50 transition-all flex items-center justify-center gap-1.5">
+                                <i class="fa-solid fa-flag text-red-500"></i> Incidencias
+                                <span id="ops-tab-issues-badge" class="hidden px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-black">0</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- SUB-PANEL 1: GESTIÓN MASIVA DE TRABAJOS -->
+                    <div id="ops-panel-works" class="space-y-4">
+                        <!-- Filtros -->
+                        <div class="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3">
+                            <div class="flex flex-col md:flex-row gap-2">
+                                <div class="relative flex-1">
+                                    <i class="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400 text-xs"></i>
+                                    <input type="text" oninput="window.opsFilterSearch = this.value; window.renderAdminOps();" placeholder="Buscar por título, autor o institución..." class="w-full pl-9 pr-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs sm:text-sm font-medium focus:border-brand-500 outline-none">
+                                </div>
+                                <select onchange="window.opsFilterCat = this.value; window.renderAdminOps();" class="p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 outline-none">
+                                    <option value="all">Lic. y Posg.</option>
+                                    <option value="Licenciatura">Licenciatura</option>
+                                    <option value="Posgrado">Posgrado</option>
+                                </select>
+                                <select onchange="window.opsFilterType = this.value; window.renderAdminOps();" class="p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 outline-none">
+                                    <option value="all">Cartel y Oral</option>
+                                    <option value="poster">Solo Carteles</option>
+                                    <option value="oral">Solo Orales</option>
+                                </select>
+                                <select onchange="window.opsFilterPhase = this.value; window.renderAdminOps();" class="p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 outline-none">
+                                    <option value="all">Todas las Fases</option>
+                                    <option value="Fase 1 (Selección)">Fase 1 (Selección)</option>
+                                    <option value="Fase 2 (Concurso)">Fase 2 (Concurso)</option>
+                                    <option value="Rechazado">Rechazados</option>
+                                </select>
+                                <select onchange="window.opsFilterStatus = this.value; window.renderAdminOps();" class="p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 outline-none">
+                                    <option value="all">Todos los estados</option>
+                                    <option value="evaluated">Con evaluaciones</option>
+                                    <option value="unevaluated">Sin evaluar</option>
+                                    <option value="under3">Faltan jueces (&lt; 3)</option>
+                                    <option value="unassigned">Sin jueces asignados</option>
+                                </select>
+                            </div>
+                            <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-100 text-xs">
+                                <span id="ops-visible-count" class="font-bold text-gray-500">0 trabajos</span>
+                                <div class="flex gap-2">
+                                    <button onclick="selectAllVisibleOpsWorks(true)" class="px-3 py-1.5 bg-brand-50 hover:bg-brand-100 text-brand-700 rounded-lg font-bold">Seleccionar visibles</button>
+                                    <button onclick="clearOpsSelection()" class="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-lg font-bold">Limpiar selección</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Barra Sticky de Acciones Masivas -->
+                        <div id="ops-bulk-bar" class="sticky top-0 z-20 bg-white/95 backdrop-blur-md p-4 rounded-2xl border-2 border-brand-200 shadow-lg space-y-3 transition-opacity opacity-60">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex items-center gap-2">
+                                    <span class="px-3 py-1 rounded-full bg-brand-600 text-white text-xs font-black"><span id="ops-selected-count">0</span> seleccionados</span>
+                                    <span class="text-xs font-bold text-gray-500 hidden sm:inline">Acciones aplicables a los trabajos marcados:</span>
+                                </div>
+                                <div class="flex flex-wrap gap-2">
+                                    <button onclick="bulkResetEvaluations()" class="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black shadow-sm flex items-center gap-1.5 transition-colors">
+                                        <i class="fa-solid fa-rotate-left"></i> Resetear Evaluaciones
+                                    </button>
+                                    <button onclick="bulkClearAllJudgesFromWorks()" class="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors">
+                                        <i class="fa-solid fa-user-slash"></i> Liberar Todos los Jueces
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="grid grid-cols-1 lg:grid-cols-2 gap-2 pt-2 border-t border-gray-100">
+                                <!-- Asignar / Retirar evaluador -->
+                                <div class="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                                    <select id="ops-bulk-judge" class="flex-1 min-w-[180px] p-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-800 outline-none"></select>
+                                    <button onclick="bulkAssignJudge()" class="px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-xl text-xs font-bold shrink-0">
+                                        <i class="fa-solid fa-user-plus mr-1"></i> Asignar
+                                    </button>
+                                    <button onclick="bulkUnassignJudge()" class="px-3 py-2 bg-gray-800 hover:bg-black text-white rounded-xl text-xs font-bold shrink-0">
+                                        <i class="fa-solid fa-user-minus mr-1"></i> Retirar
+                                    </button>
+                                </div>
+
+                                <!-- Cambiar Fase / Formato -->
+                                <div class="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                                    <select id="ops-bulk-phase" class="flex-1 p-2 bg-purple-50 border border-purple-200 rounded-xl text-xs font-bold text-purple-900 outline-none">
+                                        <option value="">Cambiar Fase...</option>
+                                        <option value="Fase 1 (Selección)">Fase 1 (Selección)</option>
+                                        <option value="Fase 2 (Concurso)">Fase 2 (Concurso)</option>
+                                        <option value="Rechazado">Rechazado</option>
+                                    </select>
+                                    <button onclick="bulkUpdateWorkField('phase')" class="px-3 py-2 bg-purple-700 hover:bg-purple-800 text-white rounded-xl text-xs font-bold shrink-0">Aplicar</button>
+
+                                    <select id="ops-bulk-type" class="flex-1 p-2 bg-blue-50 border border-blue-200 rounded-xl text-xs font-bold text-blue-900 outline-none">
+                                        <option value="">Formato...</option>
+                                        <option value="poster">Cartel</option>
+                                        <option value="oral">Oral</option>
+                                    </select>
+                                    <button onclick="bulkUpdateWorkField('type')" class="px-3 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-xs font-bold shrink-0">Aplicar</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Lista Interactiva de Trabajos -->
+                        <div id="ops-works-list" class="space-y-3"></div>
+                    </div>
+
+                    <!-- SUB-PANEL 2: MONITOR DE CARGA Y RELEVOS -->
+                    <div id="ops-panel-judges" class="hidden space-y-4">
+                        <div class="bg-blue-50 border border-blue-200 p-4 rounded-2xl text-xs sm:text-sm text-blue-900 font-medium flex items-start gap-3">
+                            <i class="fa-solid fa-circle-info text-blue-600 text-lg mt-0.5"></i>
+                            <div>Supervisa el avance de cada evaluador en tiempo real. Si algún juez no puede asistir, utiliza <strong>Transferir</strong> para pasar únicamente sus trabajos pendientes a otro juez o suplente sin afectar sus evaluaciones ya terminadas.</div>
+                        </div>
+                        <div id="ops-judges-list" class="grid md:grid-cols-2 gap-4"></div>
+                    </div>
+
+                    <!-- SUB-PANEL 3: INCIDENCIAS REPORTADAS -->
+                    <div id="ops-panel-issues" class="hidden space-y-4">
+                        <div id="ops-issues-list" class="space-y-3"></div>
                     </div>
                 </div>
 
@@ -1445,7 +2114,7 @@
                     <div id="results-content"></div>
                 </div>
 
-                <!-- NUEVO VIEW: ACTIVITY LOGS (SOLO ADMIN) -->
+                <!-- VIEW: ACTIVITY LOGS (SOLO ADMIN) -->
                 <div id="view-logs" class="app-view hidden max-w-6xl mx-auto animate-fade-in pb-12">
                     <div class="flex flex-col md:flex-row justify-between items-start md:items-end mb-6 sm:mb-8 gap-4 bg-white p-5 sm:p-8 rounded-2xl sm:rounded-3xl shadow-sm border border-gray-100">
                         <div>

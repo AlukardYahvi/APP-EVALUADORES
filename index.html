@@ -173,7 +173,7 @@
         let allUsers = [];
         let allEvaluations = [];
         let allActivityLogs = [];
-        let allWorkIssues = []; // NUEVO: Incidencias reportadas por jurados
+        let allWorkIssues = [];
         let pendingConfirmAction = null;
         let currentEvalWork = null;
         let currentCriteria = []; 
@@ -187,7 +187,6 @@
         window.adminSearchLog = '';
         window.isEvaluatingAsAdminOverride = false;
 
-        // NUEVO: Estado del Centro de Operaciones Admin
         let selectedOpsWorkIds = new Set();
         window.activeOpsTab = 'works'; // 'works' | 'judges' | 'issues'
         window.opsFilterSearch = '';
@@ -242,7 +241,6 @@
         };
 
         window.switchView = (viewId) => {
-            // Protección estricta de vistas exclusivas de administradores
             if (['view-admin', 'view-admin-ops', 'view-results', 'view-logs'].includes(viewId) && currentUserDoc && !isCurrentUserAdmin()) {
                 showToast("Acceso exclusivo para administradores.", "error");
                 viewId = currentUserDoc.approved ? 'view-judge' : 'view-pending';
@@ -472,7 +470,6 @@
             if (isAdmin) {
                 unsubscribes.push(onSnapshot(collection(db, basePath + 'users'), snap => {
                     allUsers = snap.docs.map(d => ({uid: d.id, ...d.data()})); 
-                    // Mantener sincronizado currentUserDoc en caso de cambios en sus propias asignaciones
                     const me = allUsers.find(u => u.uid === currentUser?.uid);
                     if (me) currentUserDoc = me;
                     window.renderAdminJudges();
@@ -488,7 +485,6 @@
                     if(!document.getElementById('view-logs').classList.contains('hidden')) window.renderActivityLogs();
                 }));
 
-                // NUEVO: Listener de incidencias reportadas (solo admin)
                 unsubscribes.push(onSnapshot(collection(db, basePath + 'work_issues'), snap => {
                     allWorkIssues = snap.docs
                         .map(d => ({id: d.id, ...d.data()}))
@@ -497,7 +493,6 @@
                     if(!document.getElementById('view-admin-ops').classList.contains('hidden')) window.renderAdminOps();
                 }));
             } else if (currentUser) {
-                // Para jurados: escuchar cambios en su propio documento por si un admin les asigna o retira trabajos en vivo
                 unsubscribes.push(onSnapshot(doc(db, basePath + 'users', currentUser.uid), snap => {
                     if (snap.exists()) {
                         currentUserDoc = snap.data();
@@ -714,7 +709,7 @@
         };
 
         // ============================================================
-        // NUEVO: CENTRO DE OPERACIONES ADMIN (EXCLUSIVO ADMINISTRADORES)
+        // CENTRO DE OPERACIONES ADMIN (EXCLUSIVO ADMINISTRADORES)
         // ============================================================
 
         function getApprovedJudges() {
@@ -771,11 +766,9 @@
         window.renderAdminOps = () => {
             if (!isCurrentUserAdmin()) return;
 
-            // Limpiar IDs seleccionados que ya no existan
             const validWorkIds = new Set(allWorks.map(w => w.id));
             selectedOpsWorkIds.forEach(id => { if (!validWorkIds.has(id)) selectedOpsWorkIds.delete(id); });
 
-            // Poblar selector de evaluadores para acciones masivas (preservando selección actual)
             const bulkJudgeSel = document.getElementById('ops-bulk-judge');
             if (bulkJudgeSel) {
                 const prevVal = bulkJudgeSel.value;
@@ -1291,6 +1284,7 @@
                                 <div class="mt-auto pt-4 flex gap-2">
                                     <button onclick="previewWork('${w.id}')" class="px-3 py-2 bg-gray-50 hover:bg-gray-200 text-gray-700 rounded-xl text-sm border border-gray-200" title="Ver Info"><i class="fa-solid fa-eye"></i></button>
                                     <button onclick="reportIssue('${w.id}', '${w.title.replace(/'/g, "\\'")}')" class="px-3 py-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl text-sm border border-red-100 transition-colors" title="Reportar Problema"><i class="fa-solid fa-flag"></i></button>
+                                    <button onclick="printEvaluationSheet('${w.id}')" class="px-3 py-2 bg-brand-50 hover:bg-brand-100 text-brand-700 rounded-xl text-sm border border-brand-200 transition-colors" title="Imprimir / Descargar Formato"><i class="fa-solid fa-print"></i></button>
                                     <button onclick="openEvaluation('${w.id}')" class="flex-1 py-2 ${ev ? 'bg-white border-2 border-brand-500 text-brand-700 hover:bg-brand-50' : 'bg-brand-600 text-white hover:bg-brand-700'} rounded-xl text-xs sm:text-sm font-bold shadow-sm transition-all truncate">
                                         ${ev ? 'Ver Respuestas' : '📝 Evaluar'}
                                     </button>
@@ -1392,6 +1386,172 @@
         window.setDiscrete = (btn, id, val) => {
             btn.parentElement.querySelectorAll('.score-btn').forEach(b => b.classList.remove('selected'));
             btn.classList.add('selected'); document.getElementById(`in-${id}`).value = val; calcTotal();
+        };
+
+        // NUEVO: Generar formato descargable/imprimible en papel (PDF) para el jurado
+        window.printEvaluationSheet = (workId = null) => {
+            const targetWork = workId ? allWorks.find(w => w.id === workId) : currentEvalWork;
+            if (!targetWork) {
+                showToast("No se encontró el trabajo para imprimir.", "error");
+                return;
+            }
+
+            const criteriaList = targetWork.type === 'poster' ? POSTER_CRITERIA : ORAL_CRITERIA;
+            const formatLabel = targetWork.type === 'poster' ? 'Cartel Científico' : 'Exposición Oral';
+            const judgeName = currentUserDoc?.name || 'Jurado Evaluador';
+            const todayStr = new Date().toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' });
+
+            let rowsHtml = '';
+            let lastCat = '';
+
+            criteriaList.forEach(item => {
+                if (item.category !== lastCat) {
+                    rowsHtml += `
+                        <tr class="cat-row">
+                            <td colspan="3">${escapeHtml(item.category)}</td>
+                        </tr>`;
+                    lastCat = item.category;
+                }
+
+                let optionsHtml = '';
+                if (item.type === '15-point-discrete') {
+                    optionsHtml = `<span class="opt">☐ 0</span> <span class="opt">☐ 5</span> <span class="opt">☐ 15</span>`;
+                } else if (item.type === '10-point-discrete') {
+                    optionsHtml = `<span class="opt">☐ 0</span> <span class="opt">☐ 5</span> <span class="opt">☐ 10</span>`;
+                } else if (item.type === '3-point-discrete') {
+                    optionsHtml = `<span class="opt">☐ 0</span> <span class="opt">☐ 3</span> <span class="opt">☐ 5</span>`;
+                } else if (item.type === 'yes-no') {
+                    optionsHtml = `<span class="opt">☐ No (0)</span> <span class="opt">☐ Sí (5)</span>`;
+                } else if (item.type === 'deduction') {
+                    optionsHtml = `<span class="ded">Resta hasta -${item.max} pts</span>`;
+                } else if (item.type === 'bonus') {
+                    optionsHtml = `<span class="bon">Extra hasta +${item.max} pts</span>`;
+                } else {
+                    optionsHtml = `<span>0 a ${item.max} pts</span>`;
+                }
+
+                rowsHtml += `
+                    <tr>
+                        <td>
+                            <div class="c-name">${escapeHtml(item.name)}</div>
+                            <div class="c-desc">${escapeHtml(item.desc)}</div>
+                        </td>
+                        <td class="c-opts">${optionsHtml}</td>
+                        <td class="c-score">_______</td>
+                    </tr>`;
+            });
+
+            const printWin = window.open('', '_blank', 'width=900,height=1000');
+            if (!printWin) {
+                showToast("Permite las ventanas emergentes para descargar el formato.", "error");
+                return;
+            }
+
+            printWin.document.write(`<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Formato de Evaluación - ${escapeHtml(targetWork.author)}</title>
+    <style>
+        @page { size: letter portrait; margin: 1.2cm; }
+        body { font-family: 'Segoe UI', Arial, sans-serif; color: #1f2937; margin: 0; padding: 16px; background: #fff; font-size: 11px; }
+        .no-print { display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid #e5e7eb; }
+        .btn { padding: 8px 16px; border-radius: 8px; border: none; font-weight: 700; cursor: pointer; font-size: 12px; }
+        .btn-primary { background: #6f1d46; color: #fff; }
+        .btn-sec { background: #f3f4f6; color: #374151; }
+        .header { background: #6f1d46; color: #fff; padding: 12px 16px; border-radius: 8px; text-align: center; margin-bottom: 12px; }
+        .header h1 { margin: 0; font-size: 15px; letter-spacing: 0.4px; }
+        .header p { margin: 3px 0 0; font-size: 11px; opacity: 0.9; }
+        .meta { width: 100%; border-collapse: collapse; margin-bottom: 12px; border: 1px solid #d1d5db; }
+        .meta td { padding: 5px 8px; border: 1px solid #e5e7eb; vertical-align: top; }
+        .meta .lbl { font-weight: 700; color: #6f1d46; width: 15%; background: #f9f2f5; text-transform: uppercase; font-size: 9.5px; }
+        .rubric { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
+        .rubric th { background: #4a122d; color: #fff; padding: 6px 8px; text-align: left; font-size: 10.5px; }
+        .rubric td { border: 1px solid #d1d5db; padding: 5px 7px; vertical-align: middle; }
+        .cat-row td { background: #f9f2f5; color: #6f1d46; font-weight: 800; font-size: 10.5px; text-transform: uppercase; padding: 5px 8px; }
+        .c-name { font-weight: 700; font-size: 10.5px; }
+        .c-desc { font-size: 9.5px; color: #4b5563; }
+        .c-opts { text-align: center; white-space: nowrap; width: 24%; font-size: 10.5px; }
+        .opt { display: inline-block; margin: 0 4px; font-weight: 600; }
+        .ded { color: #b91c1c; font-weight: 700; font-size: 10px; }
+        .bon { color: #15803d; font-weight: 700; font-size: 10px; }
+        .c-score { text-align: center; width: 12%; font-weight: 700; color: #6b7280; }
+        .total-box { display: flex; justify-content: flex-end; margin-bottom: 12px; }
+        .total-inner { border: 2px solid #6f1d46; border-radius: 8px; padding: 8px 16px; background: #f9f2f5; font-size: 13px; font-weight: 800; color: #6f1d46; }
+        .obs { border: 1px solid #d1d5db; border-radius: 6px; padding: 8px 10px; min-height: 55px; margin-bottom: 18px; }
+        .obs-title { font-weight: 700; color: #6f1d46; font-size: 10px; text-transform: uppercase; margin-bottom: 6px; }
+        .sign-row { display: flex; justify-content: space-between; margin-top: 24px; gap: 30px; }
+        .sign-box { flex: 1; text-align: center; border-top: 1px solid #374151; padding-top: 5px; font-size: 10px; color: #374151; }
+        @media print {
+            body { padding: 0; }
+            .no-print { display: none !important; }
+            .header, .cat-row td, .meta .lbl, .rubric th, .total-inner { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        }
+    </style>
+</head>
+<body>
+    <div class="no-print">
+        <button class="btn btn-sec" onclick="window.close()">Cerrar</button>
+        <button class="btn btn-primary" onclick="window.print()">🖨️ Imprimir / Guardar como PDF</button>
+    </div>
+
+    <div class="header">
+        <h1>3ER SIMPOSIO DE INVESTIGACIÓN EN MEDICINA 2026 — IPN / ESM / LICAM</h1>
+        <p>Formato de Evaluación en Papel • Modalidad: ${formatLabel}</p>
+    </div>
+
+    <table class="meta">
+        <tr>
+            <td class="lbl">Título</td>
+            <td colspan="3"><strong>${escapeHtml(targetWork.title)}</strong></td>
+        </tr>
+        <tr>
+            <td class="lbl">Expositor</td>
+            <td>${escapeHtml(targetWork.author)}</td>
+            <td class="lbl">Institución</td>
+            <td>${escapeHtml(targetWork.institution)}</td>
+        </tr>
+        <tr>
+            <td class="lbl">Categoría</td>
+            <td>${escapeHtml(targetWork.category)} (${escapeHtml(targetWork.subModality || 'Básica')})</td>
+            <td class="lbl">Jurado</td>
+            <td>${escapeHtml(judgeName)}</td>
+        </tr>
+    </table>
+
+    <table class="rubric">
+        <thead>
+            <tr>
+                <th>Criterio de Evaluación</th>
+                <th style="text-align:center;">Opciones</th>
+                <th style="text-align:center;">Puntaje</th>
+            </tr>
+        </thead>
+        <tbody>
+            ${rowsHtml}
+        </tbody>
+    </table>
+
+    <div class="total-box">
+        <div class="total-inner">PUNTAJE TOTAL: _________ / 100 pts</div>
+    </div>
+
+    <div class="obs">
+        <div class="obs-title">Observaciones del jurado:</div>
+    </div>
+
+    <div class="sign-row">
+        <div class="sign-box">Nombre y firma del evaluador<br><strong>${escapeHtml(judgeName)}</strong></div>
+        <div class="sign-box">Fecha de evaluación<br>${todayStr}</div>
+    </div>
+
+    <script>
+        window.onload = function() { setTimeout(function() { window.print(); }, 250); };
+    <\/script>
+</body>
+</html>`);
+            printWin.document.close();
+            logActivity('Descarga de Formato', `Generó formato imprimible de "${targetWork.title}".`);
         };
 
         window.calcTotal = () => {
@@ -1927,7 +2087,7 @@
                     </div>
                 </div>
 
-                <!-- NUEVO VIEW: CENTRO DE OPERACIONES ADMIN (EXCLUSIVO ADMIN) -->
+                <!-- VIEW: CENTRO DE OPERACIONES ADMIN (EXCLUSIVO ADMIN) -->
                 <div id="view-admin-ops" class="app-view hidden max-w-7xl mx-auto animate-fade-in pb-12">
                     <div class="mb-6 bg-brand-950 text-white p-6 sm:p-8 rounded-2xl sm:rounded-3xl shadow-xl flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                         <div>
@@ -1953,7 +2113,6 @@
 
                     <!-- SUB-PANEL 1: GESTIÓN MASIVA DE TRABAJOS -->
                     <div id="ops-panel-works" class="space-y-4">
-                        <!-- Filtros -->
                         <div class="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3">
                             <div class="flex flex-col md:flex-row gap-2">
                                 <div class="relative flex-1">
@@ -1993,7 +2152,6 @@
                             </div>
                         </div>
 
-                        <!-- Barra Sticky de Acciones Masivas -->
                         <div id="ops-bulk-bar" class="sticky top-0 z-20 bg-white/95 backdrop-blur-md p-4 rounded-2xl border-2 border-brand-200 shadow-lg space-y-3 transition-opacity opacity-60">
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div class="flex items-center gap-2">
@@ -2011,7 +2169,6 @@
                             </div>
 
                             <div class="grid grid-cols-1 lg:grid-cols-2 gap-2 pt-2 border-t border-gray-100">
-                                <!-- Asignar / Retirar evaluador -->
                                 <div class="flex flex-wrap sm:flex-nowrap items-center gap-2">
                                     <select id="ops-bulk-judge" class="flex-1 min-w-[180px] p-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-800 outline-none"></select>
                                     <button onclick="bulkAssignJudge()" class="px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-xl text-xs font-bold shrink-0">
@@ -2022,7 +2179,6 @@
                                     </button>
                                 </div>
 
-                                <!-- Cambiar Fase / Formato -->
                                 <div class="flex flex-wrap sm:flex-nowrap items-center gap-2">
                                     <select id="ops-bulk-phase" class="flex-1 p-2 bg-purple-50 border border-purple-200 rounded-xl text-xs font-bold text-purple-900 outline-none">
                                         <option value="">Cambiar Fase...</option>
@@ -2042,7 +2198,6 @@
                             </div>
                         </div>
 
-                        <!-- Lista Interactiva de Trabajos -->
                         <div id="ops-works-list" class="space-y-3"></div>
                     </div>
 
@@ -2138,7 +2293,10 @@
 
                 <!-- VIEW: EVALUATION FORM -->
                 <div id="view-eval" class="app-view hidden max-w-5xl mx-auto animate-fade-in pb-12">
-                    <button id="btn-back-eval" onclick="switchView(window.isEvaluatingAsAdminOverride ? 'view-admin' : 'view-judge')" class="mb-4 sm:mb-6 px-4 py-2 sm:px-5 sm:py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-bold text-gray-600 hover:bg-gray-50 hover:text-brand-700 shadow-sm flex items-center gap-2"><i class="fa-solid fa-arrow-left"></i> Volver a mi panel</button>
+                    <div class="mb-4 sm:mb-6 flex flex-wrap items-center justify-between gap-3">
+                        <button id="btn-back-eval" onclick="switchView(window.isEvaluatingAsAdminOverride ? 'view-admin' : 'view-judge')" class="px-4 py-2 sm:px-5 sm:py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm font-bold text-gray-600 hover:bg-gray-50 hover:text-brand-700 shadow-sm flex items-center gap-2"><i class="fa-solid fa-arrow-left"></i> Volver a mi panel</button>
+                        <button type="button" onclick="printEvaluationSheet()" class="px-4 py-2 sm:px-5 sm:py-2.5 bg-brand-600 hover:bg-brand-700 text-white rounded-xl text-xs sm:text-sm font-bold shadow-sm flex items-center gap-2 transition-colors"><i class="fa-solid fa-print"></i> Imprimir / Descargar Formato (PDF)</button>
+                    </div>
 
                     <div class="bg-brand-950 rounded-2xl sm:rounded-3xl p-6 sm:p-8 md:p-10 text-white mb-6 sm:mb-8 shadow-2xl relative overflow-hidden flex flex-col md:flex-row justify-between items-start md:items-center gap-6 sm:gap-8">
                         <div class="relative z-10 flex-1 w-full">
